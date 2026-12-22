@@ -1,0 +1,2008 @@
+## =============================================================================
+## Gut microbiome classifiers for ischaemic heart disease (IHD) -- final analysis
+## Species-level metagenomic abundance data (CAG/MGS bins), MetaCardis cohort
+##
+## Pipeline (matches the manuscript Methods):
+##   1-2   Load/clean data; stratified 65/35 train/test split BEFORE any feature
+##         selection (no leakage); single seed policy (2026)
+##   3-4   Bootstrap LASSO selection stability (30 resamples, training data only);
+##         top-80 species panel
+##   5-6   Training-set correlation heatmap; Wilcoxon differential abundance
+##         (Benjamini-Hochberg)
+##   7-9   Six models tuned with 3x repeated 10-fold CV (ROC): RF, XGBoost, SVM,
+##         ElasticNet, sPLS-DA, NaiveBayes; train + test metrics (AUC with DeLong
+##         CI, accuracy, sensitivity, specificity, precision, F1, kappa, Brier)
+##   10-12 Figures (ROC, PR, calibration, confusion matrices), RF importance, SHAP
+##   13    Save fitted models and session info
+##   14    Clinical-only vs species-only vs combined (RF, XGBoost; complete cases;
+##         paired DeLong and paired-bootstrap AUPRC differences)
+##   15    Medication analyses: untreated-only (metformin/PPI-naive) refit,
+##         combined + medication covariates, drug-vs-disease species importance
+##   16    Group-stratified tracks (HC / UMMC / MMC vs IHD), each with its own split
+##   17    Panel-size and Boruta sensitivity sweep (OPTIONAL; not part of the
+##         manuscript unless you run it and report it -- this is the last and
+##         slowest section, and its outputs folder was empty at the time of
+##         writing)
+##   18    Raw-scale vs log1p comparison of all six models (needs both runs)
+##   19    Manuscript figures (Figures 1-3, S1-S3), drawn from this run's outputs
+##
+## Abundance transformation: set TRANSFORM <- "none" (primary analysis) or
+## "log1p" (full sensitivity run, separate results_figures_log1p/ folder) near
+## the top of the script; run the script once for each setting.
+##
+## Required input files (working directory):
+##   microbiome_cvd_data.csv, metadata.csv, metagenomics.csv,
+##   microbiome_data_complete.csv, data_everything.xlsx (sheet "ST14")
+## Outputs: results_figures/ (and results_figures/group_stratified/)
+## R >= 4.6; see results_figures/session_info.txt for package versions
+## =============================================================================
+
+## ---- 0. Packages -----------------------------------------------------------
+## Model roster finalized at 6: RF, XGBoost, SVM, ElasticNet, sPLSDA, NaiveBayes.
+## Removed entirely: LR, LDA, ANN (nnet), Fuzzy Forest, LightGBM, CatBoost, kNN,
+## and the Stacked ensemble (meta-learner + all out-of-fold generation code) --
+## LR/RF/XGBoost/LightGBM OOF predictions were only ever consumed by the stack,
+## so removing the stack removes that machinery too, not just the glm() call.
+pkgs <- c("data.table","dplyr","tidyr","readr","purrr",
+          "ggplot2","ggpubr","patchwork","scales",
+          "glmnet","caret","pROC","PRROC",
+          "randomForest","xgboost","kernlab",
+          "shapviz","corrplot","pheatmap","reshape2","viridis",
+          "doParallel","foreach",
+          "naivebayes",
+          "readxl",   # section 15: reads the individual drug-intake sheet from data_everything.xlsx
+          "Boruta")   # section 17: alternative species-panel selection method
+
+new_pkgs <- pkgs[!pkgs %in% installed.packages()[,"Package"]]
+if (length(new_pkgs)) install.packages(new_pkgs, dependencies = TRUE)
+invisible(lapply(pkgs, library, character.only = TRUE))
+
+## mixOmics (sPLS-DA) is wrapped defensively: it's a Bioconductor package --
+## exactly the category that already caused install trouble earlier (see
+## curatedMetagenomicData). Optional: if unavailable, the rest of the
+## benchmark still runs and sPLS-DA is simply skipped.
+HAS_MIXOMICS <- requireNamespace("mixOmics", quietly = TRUE)
+if (!HAS_MIXOMICS) {
+  message("mixOmics not found -- attempting install via BiocManager ...")
+  HAS_MIXOMICS <- tryCatch({
+    if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+    BiocManager::install("mixOmics", update = FALSE, ask = FALSE)
+    requireNamespace("mixOmics", quietly = TRUE)
+  }, error = function(e) FALSE)
+  if (!HAS_MIXOMICS) message("mixOmics install failed -- sPLS-DA will be SKIPPED (see earlier Bioconductor troubleshooting notes).")
+}
+if (HAS_MIXOMICS) library(mixOmics)
+
+## ---- Parallel backend -------------------------------------------------------
+## caret's train() will farm out each resample/tuning-grid combination across
+## cores when a parallel backend is registered + allowParallel=TRUE in
+## trainControl. This is the single biggest speed win for the SVM/RF/NN/XGBoost
+## grids below. Leave 1 core free so the machine stays responsive.
+n_cores <- max(1, parallel::detectCores() - 1)
+cl <- makePSOCKcluster(n_cores)
+registerDoParallel(cl)
+cat("Registered", n_cores, "parallel workers for caret::train().\n")
+## IMPORTANT: call stopCluster(cl) at the end of the script (see bottom) or
+## the workers will keep running in the background after the script finishes.
+
+set.seed(2026)               # single global seed for the whole pipeline
+TRAIN_PROP  <- 0.65            # train/test split proportion, used by every
+                               # createDataPartition() call in this script
+                               # (section 2's main split and every section 16
+                               # group-stratified track's own split)
+N_REPEATS   <- 3              # reduced from 5 -- 3x10-fold is a reasonable
+                               # tradeoff between stability of the estimate and
+                               # runtime; bump back up once the pipeline runs
+                               # end-to-end and you're happy with timing
+N_FOLDS     <- 10
+N_BOOT      <- 30             # reduced from 100 -- 30 bootstraps already gives
+                               # a usable selection-frequency ranking; raise
+                               # this only for a final/production run since
+                               # each bootstrap re-runs 5-fold cv.glmnet on a
+                               # high-dimensional matrix and is the slowest
+                               # single loop in the script
+TOP_N_FEATS <- 80             # final panel size, chosen by selection frequency
+## ---- Abundance transformation switch ---------------------------------------
+## "none"  = primary analysis (abundances used as provided).
+## "log1p" = full sensitivity run: log(1 + abundance) applied to every species
+##           column right after loading, so feature selection, all six models,
+##           the clinical/combined comparisons, the medication analyses, the
+##           control-group tracks and the panel sweep are ALL re-run on the
+##           transformed data. Results go to a separate folder so the two runs
+##           never overwrite each other. Run the script once per setting.
+## log1p has no fitted parameters, so applying it before the split cannot leak;
+## centring/scaling is still estimated inside the training folds by caret.
+TRANSFORM <- "log1p"          # <-- set to "log1p" for the sensitivity run
+stopifnot(TRANSFORM %in% c("none", "log1p"))
+OUT_DIR     <- if (TRANSFORM == "log1p") "results_figures_log1p" else "results_figures"
+dir.create(OUT_DIR, showWarnings = FALSE)
+cat("Abundance transformation:", TRANSFORM, "| outputs ->", OUT_DIR, "\n")
+
+## consistent plotting theme + palette used across every figure
+theme_set(theme_classic(base_size = 13))
+model_levels <- c("RF","XGBoost","SVM","ElasticNet","sPLSDA","NaiveBayes")
+model_pal <- setNames(viridis::viridis(length(model_levels)), model_levels)
+
+## ---- 1. Load & clean data ---------------------------------------------------
+data <- read_csv("microbiome_cvd_data.csv")
+str(data)
+cat("Raw dimensions:", dim(data), "\n")
+cat("Total NAs:", sum(is.na(data)), "\n")
+
+clean_data <- na.omit(data)
+if (TRANSFORM == "log1p") {
+  clean_data <- clean_data %>% dplyr::mutate(dplyr::across(-c(sample, group), log1p))
+  message("log1p applied to all species columns of clean_data.")
+}
+cat("Clean dimensions:", dim(clean_data), "\n")
+
+## Detect group labels from the data itself rather than assuming a name for
+## the control group (do NOT hardcode "HC" -- confirm what your control label
+## actually is). We only know the IHD label is "IHD372" (used throughout the
+## original script); whichever other label is present is treated as control.
+stopifnot("group" %in% names(clean_data))
+observed_levels <- unique(as.character(clean_data$group))
+cat("Observed group labels in data:", paste(observed_levels, collapse = ", "), "\n")
+
+if (!"IHD372" %in% observed_levels) {
+  stop("Expected label 'IHD372' not found in clean_data$group. Found: ",
+       paste(observed_levels, collapse = ", "),
+       ". Update the label below to match your actual IHD group name.")
+}
+control_label <- setdiff(observed_levels, "IHD372")
+if (length(control_label) != 1) {
+  stop("Expected exactly one non-IHD372 label for controls, found: ",
+       paste(control_label, collapse = ", "),
+       ". This script assumes a binary group variable -- check clean_data$group for typos/extra categories.")
+}
+cat("Using '", control_label, "' as the control label, 'IHD372' as the IHD label.\n", sep = "")
+
+clean_data$group <- factor(as.character(clean_data$group), levels = c(control_label, "IHD372"))
+stopifnot(all(table(clean_data$group) > 0))
+
+## ---- 2. Train/test split FIRST (prevents leakage into feature selection) ---
+set.seed(2026)
+train_idx  <- createDataPartition(clean_data$group, p = TRAIN_PROP, list = FALSE)
+train_full <- clean_data[train_idx, ]
+test_full  <- clean_data[-train_idx, ]
+
+cat("Training set:\n"); print(table(train_full$group))
+cat("Testing set:\n");  print(table(test_full$group))
+
+X_train_full <- train_full[, -c(1,2)]
+Y_train_full <- train_full$group
+Y_train_bin  <- ifelse(Y_train_full == "IHD372", 1, 0)
+
+## ---- 3. Feature selection with stability assessment ------------------------
+## Instead of a single LASSO fit (unstable with p >> n), run LASSO across
+## bootstrap resamples of the TRAINING set and keep features selected most
+## consistently -- this directly supports the "feature stability" analysis
+## promised in the Introduction and is more defensible than one lucky lambda.
+
+boot_selection <- matrix(0, nrow = N_BOOT, ncol = ncol(X_train_full),
+                          dimnames = list(NULL, colnames(X_train_full)))
+
+set.seed(2026)
+pb <- txtProgressBar(min = 0, max = N_BOOT, style = 3)
+for (b in seq_len(N_BOOT)) {
+  boot_rows <- sample(seq_len(nrow(X_train_full)), replace = TRUE)
+  Xb <- as.matrix(X_train_full[boot_rows, ])
+  Yb <- Y_train_bin[boot_rows]
+
+  cvfit <- tryCatch(
+    cv.glmnet(Xb, Yb, family = "binomial", alpha = 1, nfolds = 5),
+    error = function(e) NULL
+  )
+  if (is.null(cvfit)) { setTxtProgressBar(pb, b); next }
+
+  sel <- predict(cvfit, s = "lambda.min", type = "nonzero")[[1]]
+  if (length(sel)) boot_selection[b, sel] <- 1
+  setTxtProgressBar(pb, b)
+}
+close(pb)
+
+selection_freq <- sort(colMeans(boot_selection), decreasing = TRUE)
+
+feature_stability <- data.frame(
+  Feature = names(selection_freq),
+  SelectionFrequency = as.numeric(selection_freq)
+)
+write_csv(feature_stability, file.path(OUT_DIR, "feature_selection_stability.csv"))
+
+selected_features <- names(selection_freq)[seq_len(TOP_N_FEATS)]
+
+## Figure: feature-selection stability (replaces an unranked LASSO coefficient dump)
+## dplyr::slice()/slice_head() qualified explicitly throughout this script:
+## Bioconductor's S4Vectors (a transitive dependency of mia/SummarizedExperiment/
+## curatedMetagenomicData -- e.g. if external_validation_JieZ2017.R was run
+## earlier in this same R session) defines an S4 generic slice() for Rle
+## objects that can mask dplyr::slice()/slice_head() with an incompatible
+## signature, causing "Rle of type 'list' is not supported" errors otherwise.
+## Same class of bug as the dplyr::select()/mia and caret::train()/generics
+## masking issues fixed elsewhere in this codebase.
+p_stability <- feature_stability %>%
+  dplyr::slice_head(n = 30) %>%
+  mutate(Feature = factor(Feature, levels = rev(Feature))) %>%
+  ggplot(aes(x = SelectionFrequency, y = Feature)) +
+  geom_col(fill = "#3B528B") +
+  scale_x_continuous(labels = percent_format(), limits = c(0,1)) +
+  labs(title = "Top 30 features by LASSO selection frequency",
+       subtitle = paste0(N_BOOT, " bootstrap resamples of the training set only"),
+       x = "Selection frequency", y = NULL)
+
+ggsave(file.path(OUT_DIR, "feature_stability.png"), p_stability,
+       width = 8, height = 8, dpi = 300)
+
+## ---- 4. Build final train/test feature matrices ----------------------------
+## dplyr::select() qualified explicitly: mixOmics attaches MASS (one of its
+## Depends) to the search path when loaded above, and MASS::select() masks
+## dplyr::select() with an incompatible signature -- causing a confusing
+## "unused arguments" error here otherwise.
+train_sel <- train_full %>% dplyr::select(group, all_of(selected_features))
+test_sel  <- test_full  %>% dplyr::select(group, all_of(selected_features))
+
+## ---- 5. Correlation heatmap (training set only, readable labels) -----------
+cor_matrix <- cor(train_sel[,-1], use = "pairwise.complete.obs")
+
+png(file.path(OUT_DIR, "feature_correlation_heatmap.png"),
+    width = 2400, height = 2400, res = 300)
+pheatmap(cor_matrix,
+         color = colorRampPalette(c("#2166AC","white","#B2182B"))(100),
+         breaks = seq(-1, 1, length.out = 101),
+         display_numbers = FALSE,
+         fontsize_col = 6, fontsize_row = 6,
+         angle_col = 45,
+         border_color = NA,
+         main = "Pairwise correlation of top 80 selected features (training set)")
+dev.off()
+
+## ---- 6. Univariate differential-abundance testing (train set, honest) -----
+## Testing on the training set only avoids using test-set information to
+## "pre-screen" what gets reported as significant.
+wilcox_summary <- map_dfr(selected_features, function(var) {
+  values <- train_sel[[var]]
+  grp    <- train_sel$group
+  wt     <- wilcox.test(values ~ grp)
+
+  train_sel %>%
+    group_by(group) %>%
+    summarise(median = median(.data[[var]], na.rm = TRUE),
+              IQR    = IQR(.data[[var]], na.rm = TRUE),
+              .groups = "drop") %>%
+    pivot_wider(names_from = group, values_from = c(median, IQR), names_sep = "_") %>%
+    mutate(Feature = var, p_value = wt$p.value, W = unname(wt$statistic), .before = 1)
+})
+
+wilcox_summary <- wilcox_summary %>%
+  mutate(adj_p = p.adjust(p_value, method = "fdr")) %>%
+  arrange(adj_p)
+
+write_csv(wilcox_summary, file.path(OUT_DIR, "wilcoxon_differential_abundance.csv"))
+
+## Volcano-style summary figure: effect direction vs. significance
+wilcox_plot_df <- wilcox_summary %>%
+  mutate(log10_padj = -log10(adj_p),
+         sig = adj_p < 0.05)
+
+p_volcano <- ggplot(wilcox_plot_df, aes(x = reorder(Feature, log10_padj), y = log10_padj, fill = sig)) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_manual(values = c("TRUE" = "#B2182B", "FALSE" = "grey70"),
+                     labels = c("TRUE" = "FDR < 0.05", "FALSE" = "n.s."), name = NULL) +
+  labs(title = "Differential abundance of selected features (training set)",
+       x = NULL, y = expression(-log[10]~"(FDR-adjusted p-value)")) +
+  theme(axis.text.y = element_text(size = 5))
+
+ggsave(file.path(OUT_DIR, "differential_abundance_top_features.png"), p_volcano,
+       width = 8, height = 10, dpi = 300)
+
+## ---- 7. Unified model training function ------------------------------------
+ctrl <- trainControl(method = "repeatedcv", number = N_FOLDS, repeats = N_REPEATS,
+                      classProbs = TRUE, summaryFunction = twoClassSummary,
+                      savePredictions = "final", allowParallel = TRUE)
+
+## Smaller, still-sensible tuning grids. The original grids (SVM: 20 combos,
+## XGBoost: 36 combos) x 30 CV fits (3 repeats x 10 folds) = 600-1080 model
+## fits each -- that is what was making this slow. These trimmed grids keep
+## the tuning meaningful while being realistic to run on a laptop. Widen them
+## back out for a final production run once you've confirmed everything works.
+grid_svm <- expand.grid(sigma = c(0.01, 0.02), C = c(0.5, 1, 2))
+grid_rf  <- expand.grid(mtry = c(2, 5, floor(sqrt(TOP_N_FEATS))))
+## alpha spans ridge (0) -> lasso (1); glmnet fits are cheap, so 25 combos is
+## still fast despite being a wider scan than the other trimmed grids -- this
+## is prone to quasi-separation warnings on 80 correlated features over ~435
+## samples with plain unregularized logistic regression, which is exactly why
+## ElasticNet (not a plain LR) is the linear model retained in this benchmark.
+grid_glmnet <- expand.grid(alpha = c(0, 0.25, 0.5, 0.75, 1), lambda = 10^seq(-3, 0, length.out = 5))
+
+fit_caret_model <- function(method, grid = NULL, extra_args = list()) {
+  set.seed(2026)
+  t0 <- Sys.time()
+  message(">> Fitting: ", method, " ... (started ", format(t0, "%H:%M:%S"), ")")
+  args <- c(list(group ~ ., data = train_sel, method = method, metric = "ROC",
+                 preProc = c("center","scale"), trControl = ctrl, tuneGrid = grid),
+            extra_args)
+  ## caret::train qualified explicitly: some other package attached in the R
+  ## session (commonly one of the tidymodels packages, e.g. `generics`/
+  ## `parsnip`/`workflows`, via `library()` earlier in the session or loaded
+  ## by RStudio) can also define a `train` generic with no formula method,
+  ## which silently shadows caret::train and throws "no applicable method
+  ## for 'train' applied to an object of class 'formula'" -- same class of
+  ## bug as the dplyr::select()/mia masking issue in the external-validation
+  ## script.
+  fit <- do.call(caret::train, args)
+
+  ## Safety net: if every resample came back NA, the real error was almost
+  ## certainly swallowed by caret's internal tryCatch (common with nested
+  ## parallelism, e.g. a model package doing its own multithreading inside a
+  ## doParallel worker). Re-run this one model sequentially (no parallel
+  ## backend) so the actual underlying error message surfaces instead of a
+  ## meaningless "missing ROC" summary.
+  all_na <- all(is.na(fit$results$ROC))
+  if (isTRUE(all_na)) {
+    message("   !! All resamples were NA for '", method,
+            "' -- re-running sequentially (no parallel) to reveal the real error ...")
+    was_registered <- foreach::getDoParWorkers() > 1
+    if (was_registered) registerDoSEQ()
+    args_seq <- c(list(group ~ ., data = train_sel, method = method, metric = "ROC",
+                        preProc = c("center","scale"),
+                        trControl = { c2 <- ctrl; c2$allowParallel <- FALSE; c2 },
+                        tuneGrid = if (!is.null(grid)) grid[1, , drop = FALSE] else grid),
+                  extra_args)
+    fit <- do.call(caret::train, args_seq)  # will now throw/print the real error if one exists
+    if (was_registered) registerDoParallel(cl)
+  }
+
+  message("   done in ", round(difftime(Sys.time(), t0, units = "secs"), 1), " sec")
+  fit
+}
+
+fit.svm <- fit_caret_model("svmRadial", grid_svm)
+fit.rf  <- fit_caret_model("rf",        grid_rf)
+fit.glmnet <- fit_caret_model("glmnet", grid_glmnet)
+
+## Naive Bayes: cheap baseline, small tuning grid by design (meant to
+## establish a floor for comparison, not to be competitive).
+fit.nb  <- fit_caret_model("naive_bayes")
+
+## ---- XGBoost: manual tuning via xgb.cv (bypasses caret's xgbTree wrapper) --
+## caret's built-in "xgbTree" method has repeatedly shown broken behavior with
+## current xgboost versions (the earlier "ntree_limit is deprecated" warning,
+## and all-NA resampling results even after fixing the nested-parallelism
+## issue, both point to a caret<->xgboost version mismatch inside caret's own
+## model code -- not something fixable from our script). Tuning/fitting via
+## xgboost's own native xgb.cv/xgb.train interface avoids caret's wrapper
+## entirely and is more robust (and typically faster, since it skips caret's
+## overhead).
+xgb_grid <- expand.grid(max_depth = c(2, 3, 4), eta = c(0.05, 0.1),
+                         subsample = 0.8, colsample_bytree = 0.8,
+                         min_child_weight = 1, gamma = 0)
+
+dtrain_full <- xgb.DMatrix(data.matrix(train_sel[,-1]), label = Y_train_bin)
+
+set.seed(2026)
+message(">> Tuning XGBoost via native xgb.cv ...")
+## NOTE: maximize = TRUE is required below. Without it, xgboost does not know
+## that a higher AUC is better, so best_iteration comes back NULL, which
+## silently produces a length-0 vector when used to index test_auc_mean --
+## that is what previously crashed data.frame() with "differing rows: 1, 0".
+xgb_tuning <- purrr::pmap_dfr(xgb_grid, function(max_depth, eta, subsample, colsample_bytree, min_child_weight, gamma) {
+  cvres <- xgb.cv(params = list(max_depth = max_depth, eta = eta, subsample = subsample, colsample_bytree = colsample_bytree, min_child_weight = min_child_weight, gamma = gamma, objective = "binary:logistic", eval_metric = "auc", nthread = 1), data = dtrain_full, nrounds = 150, nfold = N_FOLDS, early_stopping_rounds = 15, maximize = TRUE, verbose = 0, showsd = TRUE)
+
+  best_iter <- cvres$best_iteration
+  if (is.null(best_iter) || length(best_iter) == 0) {
+    best_iter <- which.max(cvres$evaluation_log$test_auc_mean)
+  }
+
+  data.frame(max_depth = max_depth, eta = eta, subsample = subsample, colsample_bytree = colsample_bytree, min_child_weight = min_child_weight, gamma = gamma, nrounds = best_iter, mean_test_auc = cvres$evaluation_log$test_auc_mean[best_iter])
+})
+
+best_xgb <- xgb_tuning %>% arrange(desc(mean_test_auc)) %>% dplyr::slice(1)
+message(">> Best XGBoost params selected via xgb.cv:")
+print(best_xgb)
+
+fit.xgb <- xgb.train(
+  params = list(max_depth = best_xgb$max_depth, eta = best_xgb$eta,
+                subsample = best_xgb$subsample, colsample_bytree = best_xgb$colsample_bytree,
+                min_child_weight = best_xgb$min_child_weight, gamma = best_xgb$gamma,
+                objective = "binary:logistic", nthread = 1),
+  data = dtrain_full, nrounds = best_xgb$nrounds
+)
+
+## ---- sPLS-DA via mixOmics (optional -- skipped cleanly if unavailable) -----
+## Light tuning only (small keepX grid, ncomp <= 3) per the focused/faster
+## priority; this is the standard, reviewer-expected method in microbiome ML
+## benchmarking, so worth including even in a lean form.
+if (HAS_MIXOMICS) {
+  message(">> Fitting: sPLS-DA (mixOmics) ...")
+  X_mo <- as.matrix(train_sel[,-1]); Y_mo <- train_sel$group
+  set.seed(2026)
+  tune_splsda <- tryCatch(
+    tune.splsda(X_mo, Y_mo, ncomp = 3, validation = "Mfold", folds = 5,
+                test.keepX = c(10, 20, 40), nrepeat = 3, progressBar = FALSE),
+    error = function(e) NULL
+  )
+  best_ncomp <- if (!is.null(tune_splsda)) tune_splsda$choice.ncomp$ncomp else 2
+  best_ncomp <- max(1, best_ncomp)
+  best_keepX <- if (!is.null(tune_splsda)) tune_splsda$choice.keepX[seq_len(best_ncomp)] else rep(20, best_ncomp)
+
+  fit.splsda <- splsda(X_mo, Y_mo, ncomp = best_ncomp, keepX = best_keepX)
+
+  splsda_prob <- function(newdata) {
+    pred <- predict(fit.splsda, as.matrix(newdata[,-1]))
+    pred$predict[, "IHD372", best_ncomp]  # continuous score for ROC/AUC
+  }
+  splsda_prob_train <- splsda_prob(train_sel)
+  splsda_prob_test  <- splsda_prob(test_sel)
+}
+
+## NOTE: fit.xgb is a native booster, fit.splsda uses custom predict logic --
+## neither shares caret's predict() interface, so both are excluded from
+## `models` and handled separately in metrics collection.
+models <- list(ElasticNet = fit.glmnet, SVM = fit.svm, RF = fit.rf, NaiveBayes = fit.nb)
+
+## ---- 8. Unified prediction + metric collection (train + test, no bugs) ----
+get_metrics <- function(fit, newdata, positive = "IHD372") {
+  pred_class <- predict(fit, newdata)
+  pred_prob  <- predict(fit, newdata, type = "prob")[, positive]
+
+  cm  <- confusionMatrix(pred_class, newdata$group, positive = positive)
+  roc_obj <- roc(newdata$group, pred_prob, levels = rev(levels(newdata$group)), quiet = TRUE)
+  ci_auc  <- ci.auc(roc_obj)
+  brier   <- mean((as.numeric(newdata$group == positive) - pred_prob)^2)
+
+  list(
+    cm = cm, roc = roc_obj, prob = pred_prob,
+    metrics = data.frame(
+      Accuracy    = unname(cm$overall["Accuracy"]),
+      Kappa       = unname(cm$overall["Kappa"]),
+      Sensitivity = unname(cm$byClass["Sensitivity"]),
+      Specificity = unname(cm$byClass["Specificity"]),
+      Precision   = unname(cm$byClass["Precision"]),
+      F1          = unname(cm$byClass["F1"]),
+      AUC         = as.numeric(roc_obj$auc),
+      AUC_lower   = ci_auc[1], AUC_upper = ci_auc[3],
+      Brier       = brier
+    )
+  )
+}
+
+## Fuzzy Forest and XGBoost handled separately below since they don't share
+## caret's `predict(..., type="prob")` interface identically; wrap into the
+## same output shape so everything downstream is uniform.
+results_train <- list()
+results_test  <- list()
+
+for (nm in names(models)) {
+  results_train[[nm]] <- get_metrics(models[[nm]], train_sel)
+  results_test[[nm]]  <- get_metrics(models[[nm]], test_sel)
+}
+
+## XGBoost (native xgb.Booster -- predict() interface differs from caret,
+## so it's handled explicitly here rather than via the generic get_metrics()
+## helper).
+xgb_prob_train <- predict(fit.xgb, xgb.DMatrix(data.matrix(train_sel[,-1])))
+xgb_prob_test  <- predict(fit.xgb, xgb.DMatrix(data.matrix(test_sel[,-1])))
+
+get_metrics_from_prob <- function(prob, truth_factor, positive = "IHD372") {
+  neg <- setdiff(levels(truth_factor), positive)
+  pred_class <- factor(ifelse(prob > 0.5, positive, neg), levels = levels(truth_factor))
+  cm      <- confusionMatrix(pred_class, truth_factor, positive = positive)
+  roc_obj <- roc(truth_factor, prob, levels = rev(levels(truth_factor)), quiet = TRUE)
+  ci_auc  <- ci.auc(roc_obj)
+  brier   <- mean((as.numeric(truth_factor == positive) - prob)^2)
+  list(cm = cm, roc = roc_obj, prob = prob,
+       metrics = data.frame(
+         Accuracy = unname(cm$overall["Accuracy"]), Kappa = unname(cm$overall["Kappa"]),
+         Sensitivity = unname(cm$byClass["Sensitivity"]), Specificity = unname(cm$byClass["Specificity"]),
+         Precision = unname(cm$byClass["Precision"]), F1 = unname(cm$byClass["F1"]),
+         AUC = as.numeric(roc_obj$auc), AUC_lower = ci_auc[1], AUC_upper = ci_auc[3],
+         Brier = brier))
+}
+
+results_train[["XGBoost"]] <- get_metrics_from_prob(xgb_prob_train, train_sel$group)
+results_test[["XGBoost"]]  <- get_metrics_from_prob(xgb_prob_test,  test_sel$group)
+
+if (HAS_MIXOMICS) {
+  results_train[["sPLSDA"]] <- get_metrics_from_prob(splsda_prob_train, train_sel$group)
+  results_test[["sPLSDA"]]  <- get_metrics_from_prob(splsda_prob_test,  test_sel$group)
+}
+
+## ---- 9. Tidy summary table (fixes the copy-paste cm_xgb1 overwrite bug) ----
+summary_table <- bind_rows(
+  lapply(names(results_train), function(nm) cbind(Model = nm, Dataset = "Training", results_train[[nm]]$metrics)),
+  lapply(names(results_test),  function(nm) cbind(Model = nm, Dataset = "Testing",  results_test[[nm]]$metrics))
+) %>%
+  mutate(Model = factor(Model, levels = model_levels)) %>%
+  arrange(Dataset, desc(AUC))
+
+write_csv(summary_table, file.path(OUT_DIR, "model_performance_summary.csv"))
+print(summary_table)
+
+## ---- 10. Figures -------------------------------------------------------------
+
+## (a) Accuracy / AUC bar chart, train vs. test, with all metrics in one view
+p_metrics <- summary_table %>%
+  pivot_longer(cols = c(Accuracy, AUC, Sensitivity, Specificity), names_to = "Metric", values_to = "Value") %>%
+  ggplot(aes(x = Model, y = Value, fill = Dataset)) +
+  geom_col(position = position_dodge(0.7), width = 0.65) +
+  geom_text(aes(label = sprintf("%.2f", Value)),
+            position = position_dodge(0.7), vjust = -0.4, size = 2.6) +
+  facet_wrap(~Metric, ncol = 2) +
+  scale_fill_manual(values = c("Training" = "grey70", "Testing" = "#B2182B")) +
+  labs(title = "Model performance: training vs. testing", x = NULL, y = NULL) +
+  theme(axis.text.x = element_text(angle = 40, hjust = 1))
+
+ggsave(file.path(OUT_DIR, "model_performance_panel.png"), p_metrics,
+       width = 10, height = 8, dpi = 300)
+
+## (b) ROC curves on testing set, ggplot-based, with AUC + 95% CI in the legend
+roc_list <- lapply(names(results_test), function(nm) results_test[[nm]]$roc)
+names(roc_list) <- names(results_test)
+roc_list <- roc_list[!sapply(roc_list, is.null)]   # defensive: drops any model with no prob output
+
+roc_df <- map_dfr(names(roc_list), function(nm) {
+  r <- roc_list[[nm]]
+  data.frame(Model = nm,
+             Specificity = r$specificities,
+             Sensitivity = r$sensitivities)
+})
+
+auc_labels <- summary_table %>%
+  filter(Dataset == "Testing", !is.na(AUC)) %>%
+  mutate(label = sprintf("%s: AUC = %.3f (%.3f-%.3f)", Model, AUC, AUC_lower, AUC_upper)) %>%
+  arrange(desc(AUC)) %>% pull(label)
+
+p_roc <- ggplot(roc_df, aes(x = 1 - Specificity, y = Sensitivity, color = Model)) +
+  geom_path(linewidth = 1) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey50") +
+  scale_color_manual(values = model_pal) +
+  coord_equal() +
+  labs(title = "ROC curves on held-out testing set",
+       subtitle = paste(auc_labels, collapse = "\n"),
+       x = "1 - Specificity (False Positive Rate)", y = "Sensitivity (True Positive Rate)") +
+  theme(plot.subtitle = element_text(size = 8, family = "mono"),
+        legend.position = "right")
+
+ggsave(file.path(OUT_DIR, "roc_curves_testing.png"), p_roc, width = 9, height = 7, dpi = 300)
+
+## (c) Precision-Recall curves (more informative than ROC if classes are imbalanced)
+pr_df <- map_dfr(names(roc_list), function(nm) {
+  prob <- results_test[[nm]]$prob
+  truth <- as.numeric(test_sel$group == "IHD372")
+  pr <- pr.curve(scores.class0 = prob[truth == 1], scores.class1 = prob[truth == 0], curve = TRUE)
+  data.frame(Model = nm, Recall = pr$curve[,1], Precision = pr$curve[,2])
+})
+
+p_pr <- ggplot(pr_df, aes(x = Recall, y = Precision, color = Model)) +
+  geom_path(linewidth = 1) +
+  scale_color_manual(values = model_pal) +
+  labs(title = "Precision-Recall curves on held-out testing set", x = "Recall", y = "Precision")
+
+ggsave(file.path(OUT_DIR, "pr_curves_testing.png"), p_pr, width = 8, height = 6, dpi = 300)
+
+## (d) Confusion-matrix heatmaps (replaces raw console dumps)
+cm_plot_df <- map_dfr(names(results_test), function(nm) {
+  tab <- as.data.frame(results_test[[nm]]$cm$table)
+  tab$Model <- nm
+  tab
+})
+
+p_cm <- ggplot(cm_plot_df, aes(x = Reference, y = Prediction, fill = Freq)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = Freq), size = 4) +
+  scale_fill_gradient(low = "white", high = "#B2182B") +
+  facet_wrap(~Model, nrow = 2) +
+  labs(title = "Confusion matrices on held-out testing set") +
+  theme(legend.position = "none")
+
+ggsave(file.path(OUT_DIR, "confusion_matrices_testing.png"), p_cm, width = 10, height = 7, dpi = 300)
+
+## (e) Calibration plot (are predicted probabilities trustworthy?)
+calib_df <- map_dfr(names(roc_list), function(nm) {
+  prob  <- results_test[[nm]]$prob
+  truth <- as.numeric(test_sel$group == "IHD372")
+  bins  <- cut(prob, breaks = seq(0, 1, 0.2), include.lowest = TRUE)
+  data.frame(Model = nm, prob = prob, truth = truth, bin = bins) %>%
+    group_by(Model, bin) %>%
+    summarise(mean_pred = mean(prob), obs_freq = mean(truth), n = n(), .groups = "drop")
+})
+
+p_calib <- ggplot(calib_df, aes(x = mean_pred, y = obs_freq, color = Model)) +
+  geom_point(aes(size = n)) +
+  geom_line() +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey50") +
+  scale_color_manual(values = model_pal) +
+  labs(title = "Calibration: predicted probability vs. observed IHD frequency",
+       x = "Mean predicted probability", y = "Observed frequency", size = "n per bin")
+
+ggsave(file.path(OUT_DIR, "calibration_plot.png"), p_calib, width = 8, height = 6, dpi = 300)
+
+## ---- 11. Feature importance (RF) --------------------------------------------
+rf_imp <- varImp(fit.rf)$importance %>%
+  as.data.frame() %>%
+  tibble::rownames_to_column("Feature") %>%
+  arrange(desc(Overall)) %>%
+  dplyr::slice_head(n = 25)
+
+p_rf_imp <- ggplot(rf_imp, aes(x = reorder(Feature, Overall), y = Overall)) +
+  geom_col(fill = "#3B528B") +
+  coord_flip() +
+  labs(title = "Top 25 Random Forest features", x = NULL, y = "Importance (scaled)")
+
+ggsave(file.path(OUT_DIR, "rf_feature_importance.png"), p_rf_imp, width = 8, height = 8, dpi = 300)
+
+## ---- 12. SHAP interpretation (XGBoost, via fast TreeSHAP) -------------------
+## fit.xgb is already a native xgb.Booster fit with the tuned hyperparameters
+## from xgb.cv (see section 7), so no refit is needed here -- just reuse it.
+xgb_final <- fit.xgb
+
+shp <- shapviz(xgb_final, X_pred = data.matrix(train_sel[,-1]), X = train_sel[,-1])
+
+p_shap_bar  <- sv_importance(shp, show_numbers = TRUE) + labs(title = "Global SHAP feature importance (XGBoost)")
+p_shap_bee  <- sv_importance(shp, kind = "beeswarm") + labs(title = "SHAP value distribution (XGBoost)")
+p_shap_wf   <- sv_waterfall(shp, row_id = 1) + labs(title = "SHAP waterfall, example patient #1")
+
+ggsave(file.path(OUT_DIR, "shap_importance_bar.png"), p_shap_bar, width = 8, height = 8, dpi = 300)
+ggsave(file.path(OUT_DIR, "shap_importance_beeswarm.png"), p_shap_bee, width = 8, height = 8, dpi = 300)
+ggsave(file.path(OUT_DIR, "shap_waterfall_patient1.png"), p_shap_wf, width = 8, height = 6, dpi = 300)
+
+## Optional: SHAP interaction plot. This is O(n_features^2 x n_obs) and is
+## routinely the single slowest line in the whole script for datasets with
+## 80 features -- guard tightly and subsample observations if needed rather
+## than skip the plot entirely.
+shap_interaction_max_obs <- 300
+if (nrow(train_sel) > shap_interaction_max_obs) {
+  message(">> Subsampling to ", shap_interaction_max_obs,
+          " observations for SHAP interaction plot (was ", nrow(train_sel), ")")
+  set.seed(2026)
+  interaction_rows <- sample(seq_len(nrow(train_sel)), shap_interaction_max_obs)
+} else {
+  interaction_rows <- seq_len(nrow(train_sel))
+}
+message(">> Computing SHAP interactions (this is the slowest single step) ...")
+t0 <- Sys.time()
+shp_i <- shapviz(xgb_final, X_pred = data.matrix(train_sel[interaction_rows, -1]),
+                  X = train_sel[interaction_rows, -1], interactions = TRUE)
+message("   done in ", round(difftime(Sys.time(), t0, units = "secs"), 1), " sec")
+p_shap_int <- sv_interaction(shp_i) +
+  theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust = 1))
+ggsave(file.path(OUT_DIR, "shap_interactions.png"), p_shap_int, width = 9, height = 9, dpi = 300)
+
+## ---- 13. Save all fitted models + session info for reproducibility ---------
+saveRDS(models,   file.path(OUT_DIR, "caret_models.rds"))
+saveRDS(train_sel, file.path(OUT_DIR, "train_sel.rds"))  # needed for external-validation robustness checks
+if (HAS_MIXOMICS) saveRDS(fit.splsda, file.path(OUT_DIR, "splsda_final_model.rds"))
+saveRDS(xgb_final,file.path(OUT_DIR, "xgboost_final_model.rds"))
+writeLines(capture.output(sessionInfo()), file.path(OUT_DIR, "session_info.txt"))
+
+cat("\nAll figures and tables written to:", normalizePath(OUT_DIR), "\n")
+
+## =============================================================================
+## ---- 14. Clinical-only vs. Species-only vs. Combined model comparison ------
+## The paper's central "is the microbiome worth adding beyond routine clinical/
+## lifestyle variables?" analysis. Clinical covariates come from metadata.csv
+## (age, bmi, waist, triglycerides, CRP, HbA1c, sbp, dbp, physical_activity,
+## gender, diabetes) -- confirmed an exact 647/647-row match to
+## microbiome_cvd_data.csv by `sample`. No medication/smoking/alcohol/diet data
+## exists anywhere in this cohort's files, so this is a clinical/lifestyle-only
+## comparison (a medication sensitivity analysis was explicitly descoped).
+##
+## Complete-case analysis (per decision): rows with any NA across the 11
+## clinical covariates are dropped for ALL THREE tracks so that Clinical-only,
+## Species-only, and Combined are compared on the identical held-out patients
+## -- this is also what makes the paired DeLong AUC test below valid (DeLong's
+## method requires both ROC curves to be computed on the same subjects).
+## Species selection is NOT redone here -- `selected_features` (the 80-species
+## panel from section 3) and the existing train/test split are reused as-is.
+## =============================================================================
+message("\n==== Section 14: Clinical-only vs. Species-only vs. Combined ====")
+
+clinical_vars <- c("age","bmi","waist","triglycerides","CRP","HbA1c","sbp","dbp",
+                    "physical_activity","gender","diabetes")
+
+metadata_raw <- read_csv("metadata.csv", show_col_types = FALSE)
+stopifnot(all(clinical_vars %in% names(metadata_raw)))
+
+clin_join <- metadata_raw %>%
+  dplyr::select(sample, all_of(clinical_vars)) %>%
+  mutate(gender = factor(gender), diabetes = factor(diabetes)) %>%
+  filter(complete.cases(dplyr::select(., all_of(clinical_vars))))
+
+cat("Complete-case clinical rows:", nrow(clin_join), "of", nrow(metadata_raw), "total\n")
+
+train_cc_ids <- intersect(train_full$sample, clin_join$sample)
+test_cc_ids  <- intersect(test_full$sample,  clin_join$sample)
+cat("Complete-case training rows:", length(train_cc_ids), "of", nrow(train_full), "\n")
+cat("Complete-case testing rows: ", length(test_cc_ids),  "of", nrow(test_full),  "\n")
+
+## ---- 14a. Build the three complete-case feature matrices --------------------
+## dplyr::left_join() qualified explicitly: mia (a transitive dependency of
+## curatedMetagenomicData/SummarizedExperiment, e.g. from an earlier
+## external_validation_JieZ2017.R run in this same session) defines a
+## left_join() method restricted to SummarizedExperiment objects, which masks
+## dplyr::left_join() and rejects plain data frames with "Input includes an
+## object that is not 'SummarizedExperiment'." Same class of bug as the
+## select()/train()/slice() masking issues fixed earlier.
+train_clin <- train_full %>% dplyr::filter(sample %in% train_cc_ids) %>%
+  dplyr::select(sample, group) %>% dplyr::left_join(clin_join, by = "sample") %>% dplyr::select(-sample)
+test_clin  <- test_full  %>% dplyr::filter(sample %in% test_cc_ids)  %>%
+  dplyr::select(sample, group) %>% dplyr::left_join(clin_join, by = "sample") %>% dplyr::select(-sample)
+
+train_comb <- train_sel %>% mutate(sample = train_full$sample) %>%
+  dplyr::filter(sample %in% train_cc_ids) %>% dplyr::left_join(clin_join, by = "sample") %>% dplyr::select(-sample)
+test_comb  <- test_sel  %>% mutate(sample = test_full$sample) %>%
+  dplyr::filter(sample %in% test_cc_ids)  %>% dplyr::left_join(clin_join, by = "sample") %>% dplyr::select(-sample)
+
+test_mask_cc <- test_full$sample %in% test_cc_ids
+test_sel_cc  <- test_sel[test_mask_cc, ]
+
+## Sanity check: all three complete-case test matrices must be identically
+## ordered/labelled patients, or the paired DeLong test below is invalid.
+stopifnot(identical(as.character(test_clin$group), as.character(test_comb$group)),
+          identical(as.character(test_clin$group), as.character(test_sel_cc$group)))
+truth_cc <- test_clin$group
+
+## ---- 14b. Track 1 -- Clinical-only (RF, XGBoost) -----------------------------
+## Fits the SAME two algorithms used for Species-only and Combined below, on
+## the 11 clinical covariates only. This is deliberate: comparing a mismatched
+## algorithm as a clinical baseline against the species/combined models
+## conflates "does the feature set help" with "is this a better algorithm",
+## which isn't a fair apples-to-apples read. Fitting identical algorithms per
+## feature set means every Track comparison below isolates the feature-set
+## effect alone. Same tuning approach as the Combined block (14d).
+p_clin       <- ncol(train_clin) - 1
+grid_rf_clin <- expand.grid(mtry = unique(pmax(2, c(2, 5, floor(sqrt(p_clin))))))
+
+set.seed(2026)
+fit_clin_rf <- caret::train(group ~ ., data = train_clin, method = "rf", metric = "ROC",
+                             preProc = c("center","scale"), trControl = ctrl, tuneGrid = grid_rf_clin)
+
+make_xgb_matrix_clin <- function(df) {
+  df %>%
+    mutate(gender_Male = ifelse(gender == "Male", 1, 0),
+           diabetes_Yes = ifelse(diabetes == "Yes", 1, 0)) %>%
+    dplyr::select(-group, -gender, -diabetes) %>%
+    data.matrix()
+}
+Xtr_clin      <- make_xgb_matrix_clin(train_clin)
+Xte_clin      <- make_xgb_matrix_clin(test_clin)
+dtrain_clin   <- xgb.DMatrix(Xtr_clin, label = ifelse(train_clin$group == "IHD372", 1, 0))
+
+set.seed(2026)
+message(">> Tuning clinical-only XGBoost via native xgb.cv ...")
+xgb_tuning_clin <- purrr::pmap_dfr(xgb_grid, function(max_depth, eta, subsample, colsample_bytree, min_child_weight, gamma) {
+  cvres <- xgb.cv(params = list(max_depth = max_depth, eta = eta, subsample = subsample, colsample_bytree = colsample_bytree, min_child_weight = min_child_weight, gamma = gamma, objective = "binary:logistic", eval_metric = "auc", nthread = 1), data = dtrain_clin, nrounds = 150, nfold = N_FOLDS, early_stopping_rounds = 15, maximize = TRUE, verbose = 0)
+  best_iter <- cvres$best_iteration
+  if (is.null(best_iter) || length(best_iter) == 0) best_iter <- which.max(cvres$evaluation_log$test_auc_mean)
+  data.frame(max_depth = max_depth, eta = eta, subsample = subsample, colsample_bytree = colsample_bytree, min_child_weight = min_child_weight, gamma = gamma, nrounds = best_iter, mean_test_auc = cvres$evaluation_log$test_auc_mean[best_iter])
+})
+best_xgb_clin <- xgb_tuning_clin %>% arrange(desc(mean_test_auc)) %>% dplyr::slice(1)
+
+fit_clin_xgb <- xgb.train(
+  params = list(max_depth = best_xgb_clin$max_depth, eta = best_xgb_clin$eta,
+                subsample = best_xgb_clin$subsample, colsample_bytree = best_xgb_clin$colsample_bytree,
+                min_child_weight = best_xgb_clin$min_child_weight, gamma = best_xgb_clin$gamma,
+                objective = "binary:logistic", nthread = 1),
+  data = dtrain_clin, nrounds = best_xgb_clin$nrounds
+)
+
+clin_rf_prob_test    <- predict(fit_clin_rf, test_clin, type = "prob")[, "IHD372"]
+clin_xgb_prob_test   <- predict(fit_clin_xgb, xgb.DMatrix(Xte_clin))
+
+## ---- 14c. Track 2 -- Species-only (reuse already-fitted models, no refit) ---
+## Rescored on the complete-case test subset ONLY so it is paired with the
+## other two tracks below; the original full-test-set numbers for these same
+## models are already in model_performance_summary.csv.
+rf_prob_test_cc    <- predict(models$RF, test_sel_cc, type = "prob")[, "IHD372"]
+xgb_prob_test_cc   <- predict(xgb_final, xgb.DMatrix(data.matrix(test_sel_cc[,-1])))
+
+## ---- 14d. Track 3 -- Combined (80-species panel + clinical covariates) -----
+## RF and XGBoost are refit on the concatenated feature matrix (same trainControl
+## / xgb.cv tuning approach as sections 7 and 7's XGBoost block, applied to the
+## expanded predictor set).
+p_comb        <- ncol(train_comb) - 1
+grid_rf_comb  <- expand.grid(mtry = unique(pmax(2, c(2, 5, floor(sqrt(p_comb))))))
+
+set.seed(2026)
+fit_comb_rf <- caret::train(group ~ ., data = train_comb, method = "rf", metric = "ROC",
+                      preProc = c("center","scale"), trControl = ctrl, tuneGrid = grid_rf_comb)
+
+make_xgb_matrix <- function(df) {
+  df %>%
+    mutate(gender_Male = ifelse(gender == "Male", 1, 0),
+           diabetes_Yes = ifelse(diabetes == "Yes", 1, 0)) %>%
+    dplyr::select(-group, -gender, -diabetes) %>%
+    data.matrix()
+}
+Xtr_comb      <- make_xgb_matrix(train_comb)
+Xte_comb      <- make_xgb_matrix(test_comb)
+Ytr_comb_bin  <- ifelse(train_comb$group == "IHD372", 1, 0)
+dtrain_comb   <- xgb.DMatrix(Xtr_comb, label = Ytr_comb_bin)
+
+set.seed(2026)
+message(">> Tuning combined XGBoost (species + clinical) via native xgb.cv ...")
+xgb_tuning_comb <- purrr::pmap_dfr(xgb_grid, function(max_depth, eta, subsample, colsample_bytree, min_child_weight, gamma) {
+  cvres <- xgb.cv(params = list(max_depth = max_depth, eta = eta, subsample = subsample, colsample_bytree = colsample_bytree, min_child_weight = min_child_weight, gamma = gamma, objective = "binary:logistic", eval_metric = "auc", nthread = 1), data = dtrain_comb, nrounds = 150, nfold = N_FOLDS, early_stopping_rounds = 15, maximize = TRUE, verbose = 0)
+  best_iter <- cvres$best_iteration
+  if (is.null(best_iter) || length(best_iter) == 0) best_iter <- which.max(cvres$evaluation_log$test_auc_mean)
+  data.frame(max_depth = max_depth, eta = eta, subsample = subsample, colsample_bytree = colsample_bytree, min_child_weight = min_child_weight, gamma = gamma, nrounds = best_iter, mean_test_auc = cvres$evaluation_log$test_auc_mean[best_iter])
+})
+best_xgb_comb <- xgb_tuning_comb %>% arrange(desc(mean_test_auc)) %>% dplyr::slice(1)
+
+fit_comb_xgb <- xgb.train(
+  params = list(max_depth = best_xgb_comb$max_depth, eta = best_xgb_comb$eta,
+                subsample = best_xgb_comb$subsample, colsample_bytree = best_xgb_comb$colsample_bytree,
+                min_child_weight = best_xgb_comb$min_child_weight, gamma = best_xgb_comb$gamma,
+                objective = "binary:logistic", nthread = 1),
+  data = dtrain_comb, nrounds = best_xgb_comb$nrounds
+)
+
+comb_rf_prob_test    <- predict(fit_comb_rf, test_comb, type = "prob")[, "IHD372"]
+comb_xgb_prob_test   <- predict(fit_comb_xgb, xgb.DMatrix(Xte_comb))
+
+## ---- 14e. Unified metrics table across all three tracks ---------------------
+## Reuses get_metrics_from_prob() (section 8) so the metric definitions are
+## identical to the rest of the pipeline; adds AUPRC (PRROC) alongside it.
+get_auprc <- function(prob, truth_factor, positive = "IHD372") {
+  truth_bin <- as.numeric(truth_factor == positive)
+  PRROC::pr.curve(scores.class0 = prob[truth_bin == 1], scores.class1 = prob[truth_bin == 0])$auc.integral
+}
+
+track_probs <- list(
+  "Clinical-only__RF"      = clin_rf_prob_test,
+  "Clinical-only__XGBoost" = clin_xgb_prob_test,
+  "Species-only__RF"       = rf_prob_test_cc,
+  "Species-only__XGBoost"  = xgb_prob_test_cc,
+  "Combined__RF"           = comb_rf_prob_test,
+  "Combined__XGBoost"      = comb_xgb_prob_test
+)
+
+track_results <- lapply(track_probs, get_metrics_from_prob, truth_factor = truth_cc)
+
+comparison_table <- purrr::imap_dfr(track_results, function(res, nm) {
+  parts <- strsplit(nm, "__")[[1]]
+  cbind(Track = parts[1], Model = parts[2], res$metrics,
+        AUPRC = get_auprc(track_probs[[nm]], truth_cc))
+}) %>%
+  mutate(Track = factor(Track, levels = c("Clinical-only","Species-only","Combined"))) %>%
+  arrange(Track, desc(AUC))
+
+write_csv(comparison_table, file.path(OUT_DIR, "clinical_species_combined_comparison.csv"))
+print(comparison_table)
+
+## ---- 14f. Delta AUC (DeLong, paired) and delta AUPRC (paired bootstrap) ----
+## DeLong's test is specific to ROC/AUC; there is no DeLong analogue for
+## AUPRC, so the AUPRC delta CI is obtained via a paired bootstrap over test
+## patients instead (same resampled patients used for both models each
+## iteration, to preserve pairing).
+delong_auc_diff <- function(roc_a, roc_b) {
+  auc_a  <- as.numeric(pROC::auc(roc_a)); auc_b <- as.numeric(pROC::auc(roc_b))
+  var_a  <- as.numeric(pROC::var(roc_a, method = "delong"))
+  var_b  <- as.numeric(pROC::var(roc_b, method = "delong"))
+  cov_ab <- as.numeric(pROC::cov(roc_a, roc_b, method = "delong"))
+  diff   <- auc_a - auc_b
+  se     <- sqrt(var_a + var_b - 2 * cov_ab)
+  data.frame(AUC_diff = diff, AUC_diff_lower = diff - 1.96 * se, AUC_diff_upper = diff + 1.96 * se,
+             z = diff / se, DeLong_p = 2 * pnorm(-abs(diff / se)))
+}
+
+bootstrap_auprc_diff <- function(prob_a, prob_b, truth_factor, positive = "IHD372", n_boot = 2000) {
+  truth_bin <- as.numeric(truth_factor == positive)
+  n <- length(truth_bin)
+  set.seed(2026)
+  diffs <- replicate(n_boot, {
+    idx <- sample(seq_len(n), replace = TRUE)
+    tb  <- truth_bin[idx]
+    if (length(unique(tb)) < 2) return(NA_real_)
+    a <- PRROC::pr.curve(scores.class0 = prob_a[idx][tb == 1], scores.class1 = prob_a[idx][tb == 0])$auc.integral
+    b <- PRROC::pr.curve(scores.class0 = prob_b[idx][tb == 1], scores.class1 = prob_b[idx][tb == 0])$auc.integral
+    a - b
+  })
+  diffs <- diffs[!is.na(diffs)]
+  data.frame(AUPRC_diff = mean(diffs),
+             AUPRC_diff_lower = unname(quantile(diffs, 0.025)),
+             AUPRC_diff_upper = unname(quantile(diffs, 0.975)))
+}
+
+## Every comparison below is algorithm-matched (same algorithm, different
+## feature set), since Clinical-only/Species-only/Combined each fit RF and
+## XGBoost identically -- isolating the feature-set effect from the
+## algorithm choice.
+comparisons <- list(
+  list(name = "Combined-RF vs Clinical-only-RF",                 a = "Combined__RF",      b = "Clinical-only__RF"),
+  list(name = "Combined-XGBoost vs Clinical-only-XGBoost",       a = "Combined__XGBoost", b = "Clinical-only__XGBoost"),
+  list(name = "Combined-RF vs Species-only-RF",                  a = "Combined__RF",      b = "Species-only__RF"),
+  list(name = "Combined-XGBoost vs Species-only-XGBoost",        a = "Combined__XGBoost", b = "Species-only__XGBoost"),
+  list(name = "Species-only-RF vs Clinical-only-RF",             a = "Species-only__RF",      b = "Clinical-only__RF"),
+  list(name = "Species-only-XGBoost vs Clinical-only-XGBoost",   a = "Species-only__XGBoost", b = "Clinical-only__XGBoost")
+)
+
+delta_table <- purrr::map_dfr(comparisons, function(cmp) {
+  auc_part   <- delong_auc_diff(track_results[[cmp$a]]$roc, track_results[[cmp$b]]$roc)
+  auprc_part <- bootstrap_auprc_diff(track_probs[[cmp$a]], track_probs[[cmp$b]], truth_cc)
+  cbind(Comparison = cmp$name, auc_part, auprc_part)
+})
+
+write_csv(delta_table, file.path(OUT_DIR, "clinical_species_combined_deltas.csv"))
+print(delta_table)
+
+## ---- 14g. Grouped bar chart (same theme/output dir as model_performance_panel.png)
+p_clin_comb <- comparison_table %>%
+  pivot_longer(cols = c(Accuracy, AUC, Sensitivity, Specificity), names_to = "Metric", values_to = "Value") %>%
+  ggplot(aes(x = Model, y = Value, fill = Track)) +
+  geom_col(position = position_dodge(0.7), width = 0.65) +
+  geom_text(aes(label = sprintf("%.2f", Value)),
+            position = position_dodge(0.7), vjust = -0.4, size = 2.6) +
+  facet_wrap(~Metric, ncol = 2) +
+  scale_fill_manual(values = c("Clinical-only" = "grey60", "Species-only" = "#3B528B", "Combined" = "#B2182B")) +
+  labs(title = "Clinical-only vs. species-only vs. combined model performance",
+       subtitle = paste0("Held-out complete-case test set (n=", length(test_cc_ids),
+                          " of ", nrow(test_full), " total test patients)"),
+       x = NULL, y = NULL) +
+  theme(axis.text.x = element_text(angle = 40, hjust = 1))
+
+ggsave(file.path(OUT_DIR, "clinical_species_combined_panel.png"), p_clin_comb,
+       width = 10, height = 8, dpi = 300)
+
+cat("\nSection 14 outputs written to:", normalizePath(OUT_DIR), "\n")
+
+## =============================================================================
+## ---- 15. Medication sensitivity analysis (statin / metformin / PPI) --------
+## Individual-level drug data found in data_everything.xlsx, sheet ST14
+## ("Individual drug intake") -- confirmed an exact 647/647-row match to the
+## IHD372/HC275 training cohort by ID, with zero missing values. No
+## antibiotics-in-last-3-months column exists anywhere in that workbook, so
+## this sensitivity analysis covers statin/metformin/PPI only.
+##
+## Cardiovascular medications (statin, aspirin, anti-hypertensives) are
+## heavily confounded with case status (e.g. only 18% of IHD372 are
+## statin-naive vs. 96% of HC275 -- statin use is nearly a proxy for the
+## label). An "untreated" subset built from those drugs collapses to a
+## near-degenerate, case-depleted sample (as few as 31 IHD cases). Metformin
+## and PPI use are comparatively balanced across groups, so the untreated-only
+## subset below is defined by those two drugs; statin is instead added as a
+## covariate to the combined+medication model (15b), which does not require
+## discarding any cases. Species selection is NOT redone here -- the existing
+## 80-species panel (`selected_features`) and train/test split are reused.
+## =============================================================================
+message("\n==== Section 15: Medication sensitivity analysis ====")
+
+med_raw <- read_excel("data_everything.xlsx", sheet = "ST14", skip = 1) %>%
+  filter(Status %in% c("IHD372","HC275")) %>%
+  transmute(sample = ID,
+            statin    = factor(Statin),
+            metformin = factor(Metformin),
+            ppi       = factor(`Proton pump inhibitor`))
+stopifnot(all(train_full$sample %in% med_raw$sample), all(test_full$sample %in% med_raw$sample))
+
+## ---- 15a. Untreated-only (metformin- and PPI-naive) subset refit ----------
+untreated_ids <- med_raw %>% filter(metformin == "No", ppi == "No") %>% pull(sample)
+
+train_mask_unt <- train_full$sample %in% untreated_ids
+test_mask_unt  <- test_full$sample  %in% untreated_ids
+train_sel_unt  <- train_sel[train_mask_unt, ]
+test_sel_unt   <- test_sel[test_mask_unt, ]
+cat("Untreated-only (metformin- & PPI-naive) training rows:", nrow(train_sel_unt), "of", nrow(train_sel), "\n")
+print(table(train_sel_unt$group))
+cat("Untreated-only (metformin- & PPI-naive) testing rows: ", nrow(test_sel_unt),  "of", nrow(test_sel),  "\n")
+print(table(test_sel_unt$group))
+
+## RF, XGBoost -- same 80-species panel, same tuning approach as sections
+## 7/7's XGBoost block, just refit on the untreated-only rows.
+set.seed(2026)
+fit_rf_unt <- caret::train(group ~ ., data = train_sel_unt, method = "rf", metric = "ROC",
+                     preProc = c("center","scale"), trControl = ctrl, tuneGrid = grid_rf)
+
+dtrain_unt <- xgb.DMatrix(data.matrix(train_sel_unt[,-1]),
+                           label = ifelse(train_sel_unt$group == "IHD372", 1, 0))
+set.seed(2026)
+message(">> Tuning untreated-only XGBoost via native xgb.cv ...")
+xgb_tuning_unt <- purrr::pmap_dfr(xgb_grid, function(max_depth, eta, subsample, colsample_bytree, min_child_weight, gamma) {
+  cvres <- xgb.cv(params = list(max_depth = max_depth, eta = eta, subsample = subsample, colsample_bytree = colsample_bytree, min_child_weight = min_child_weight, gamma = gamma, objective = "binary:logistic", eval_metric = "auc", nthread = 1), data = dtrain_unt, nrounds = 150, nfold = N_FOLDS, early_stopping_rounds = 15, maximize = TRUE, verbose = 0)
+  best_iter <- cvres$best_iteration
+  if (is.null(best_iter) || length(best_iter) == 0) best_iter <- which.max(cvres$evaluation_log$test_auc_mean)
+  data.frame(max_depth = max_depth, eta = eta, subsample = subsample, colsample_bytree = colsample_bytree, min_child_weight = min_child_weight, gamma = gamma, nrounds = best_iter, mean_test_auc = cvres$evaluation_log$test_auc_mean[best_iter])
+})
+best_xgb_unt <- xgb_tuning_unt %>% arrange(desc(mean_test_auc)) %>% dplyr::slice(1)
+fit_xgb_unt <- xgb.train(
+  params = list(max_depth = best_xgb_unt$max_depth, eta = best_xgb_unt$eta, subsample = best_xgb_unt$subsample,
+                colsample_bytree = best_xgb_unt$colsample_bytree, min_child_weight = best_xgb_unt$min_child_weight,
+                gamma = best_xgb_unt$gamma, objective = "binary:logistic", nthread = 1),
+  data = dtrain_unt, nrounds = best_xgb_unt$nrounds
+)
+
+rf_prob_test_unt    <- predict(fit_rf_unt, test_sel_unt, type = "prob")[, "IHD372"]
+xgb_prob_test_unt   <- predict(fit_xgb_unt, xgb.DMatrix(data.matrix(test_sel_unt[,-1])))
+
+untreated_results <- list(
+  RF      = get_metrics_from_prob(rf_prob_test_unt,    test_sel_unt$group),
+  XGBoost = get_metrics_from_prob(xgb_prob_test_unt,   test_sel_unt$group)
+)
+
+## Full-cohort reference = the already-fitted species-only RF/XGBoost
+## test-set results from section 9 (no refit, per the "reuse existing
+## species-only results" convention established in section 14).
+full_cohort_ref <- summary_table %>%
+  filter(Dataset == "Testing", Model %in% c("RF","XGBoost")) %>%
+  mutate(Cohort = "Full cohort (all patients)") %>%
+  dplyr::select(Model, Cohort, Accuracy, Sensitivity, Specificity, AUC, AUC_lower, AUC_upper, Brier)
+
+untreated_summary <- purrr::imap_dfr(untreated_results, function(res, nm) {
+  cbind(Model = nm, Cohort = "Untreated-only (metformin- & PPI-naive)", res$metrics)
+}) %>% dplyr::select(Model, Cohort, Accuracy, Sensitivity, Specificity, AUC, AUC_lower, AUC_upper, Brier)
+
+untreated_comparison <- bind_rows(full_cohort_ref, untreated_summary) %>% arrange(Model, Cohort)
+
+## Point-difference shift only (untreated-only minus full-cohort) -- no CI/
+## DeLong here since these are two disjoint, unpaired patient subsets.
+untreated_deltas <- untreated_summary %>%
+  dplyr::select(Model, AUC_untreated = AUC, Accuracy_untreated = Accuracy,
+                Sensitivity_untreated = Sensitivity, Specificity_untreated = Specificity,
+                Brier_untreated = Brier) %>%
+  dplyr::left_join(full_cohort_ref %>% dplyr::select(Model, AUC_full = AUC, Accuracy_full = Accuracy,
+                                               Sensitivity_full = Sensitivity, Specificity_full = Specificity,
+                                               Brier_full = Brier),
+            by = "Model") %>%
+  mutate(Delta_AUC         = AUC_untreated - AUC_full,
+         Delta_Accuracy    = Accuracy_untreated - Accuracy_full,
+         Delta_Sensitivity = Sensitivity_untreated - Sensitivity_full,
+         Delta_Specificity = Specificity_untreated - Specificity_full,
+         Delta_Brier       = Brier_untreated - Brier_full)
+
+write_csv(untreated_comparison, file.path(OUT_DIR, "untreated_sensitivity_comparison.csv"))
+write_csv(untreated_deltas,     file.path(OUT_DIR, "untreated_sensitivity_deltas.csv"))
+print(untreated_deltas)
+
+## ---- 15b. Combined model + medication covariates (statin/metformin/PPI) ---
+## Reuses section 14's complete-case clinical IDs (train_cc_ids/test_cc_ids)
+## unchanged -- medication data has zero missingness in this cohort, so no
+## further row loss. Because the patient set is IDENTICAL to section 14's
+## Combined track, the paired DeLong test below (reusing delong_auc_diff()/
+## bootstrap_auprc_diff() from section 14) is valid against it.
+train_comb_med <- train_sel %>% mutate(sample = train_full$sample) %>%
+  filter(sample %in% train_cc_ids) %>%
+  dplyr::left_join(clin_join, by = "sample") %>%
+  dplyr::left_join(med_raw,   by = "sample") %>%
+  dplyr::select(-sample)
+test_comb_med <- test_sel %>% mutate(sample = test_full$sample) %>%
+  filter(sample %in% test_cc_ids) %>%
+  dplyr::left_join(clin_join, by = "sample") %>%
+  dplyr::left_join(med_raw,   by = "sample") %>%
+  dplyr::select(-sample)
+stopifnot(identical(as.character(test_comb_med$group), as.character(truth_cc)))
+
+p_comb_med       <- ncol(train_comb_med) - 1
+grid_rf_comb_med <- expand.grid(mtry = unique(pmax(2, c(2, 5, floor(sqrt(p_comb_med))))))
+
+set.seed(2026)
+fit_comb_med_rf <- caret::train(group ~ ., data = train_comb_med, method = "rf", metric = "ROC",
+                          preProc = c("center","scale"), trControl = ctrl, tuneGrid = grid_rf_comb_med)
+
+make_xgb_matrix_med <- function(df) {
+  df %>%
+    mutate(gender_Male   = ifelse(gender == "Male", 1, 0),
+           diabetes_Yes  = ifelse(diabetes == "Yes", 1, 0),
+           statin_Yes    = ifelse(statin == "Yes", 1, 0),
+           metformin_Yes = ifelse(metformin == "Yes", 1, 0),
+           ppi_Yes       = ifelse(ppi == "Yes", 1, 0)) %>%
+    dplyr::select(-group, -gender, -diabetes, -statin, -metformin, -ppi) %>%
+    data.matrix()
+}
+Xtr_comb_med    <- make_xgb_matrix_med(train_comb_med)
+Xte_comb_med    <- make_xgb_matrix_med(test_comb_med)
+dtrain_comb_med <- xgb.DMatrix(Xtr_comb_med, label = ifelse(train_comb_med$group == "IHD372", 1, 0))
+
+set.seed(2026)
+message(">> Tuning combined+medication XGBoost via native xgb.cv ...")
+xgb_tuning_comb_med <- purrr::pmap_dfr(xgb_grid, function(max_depth, eta, subsample, colsample_bytree, min_child_weight, gamma) {
+  cvres <- xgb.cv(params = list(max_depth = max_depth, eta = eta, subsample = subsample, colsample_bytree = colsample_bytree, min_child_weight = min_child_weight, gamma = gamma, objective = "binary:logistic", eval_metric = "auc", nthread = 1), data = dtrain_comb_med, nrounds = 150, nfold = N_FOLDS, early_stopping_rounds = 15, maximize = TRUE, verbose = 0)
+  best_iter <- cvres$best_iteration
+  if (is.null(best_iter) || length(best_iter) == 0) best_iter <- which.max(cvres$evaluation_log$test_auc_mean)
+  data.frame(max_depth = max_depth, eta = eta, subsample = subsample, colsample_bytree = colsample_bytree, min_child_weight = min_child_weight, gamma = gamma, nrounds = best_iter, mean_test_auc = cvres$evaluation_log$test_auc_mean[best_iter])
+})
+best_xgb_comb_med <- xgb_tuning_comb_med %>% arrange(desc(mean_test_auc)) %>% dplyr::slice(1)
+fit_comb_med_xgb <- xgb.train(
+  params = list(max_depth = best_xgb_comb_med$max_depth, eta = best_xgb_comb_med$eta,
+                subsample = best_xgb_comb_med$subsample, colsample_bytree = best_xgb_comb_med$colsample_bytree,
+                min_child_weight = best_xgb_comb_med$min_child_weight, gamma = best_xgb_comb_med$gamma,
+                objective = "binary:logistic", nthread = 1),
+  data = dtrain_comb_med, nrounds = best_xgb_comb_med$nrounds
+)
+
+comb_med_rf_prob_test    <- predict(fit_comb_med_rf, test_comb_med, type = "prob")[, "IHD372"]
+comb_med_xgb_prob_test   <- predict(fit_comb_med_xgb, xgb.DMatrix(Xte_comb_med))
+
+comb_med_probs   <- list(RF = comb_med_rf_prob_test, XGBoost = comb_med_xgb_prob_test)
+comb_med_results <- lapply(comb_med_probs, get_metrics_from_prob, truth_factor = truth_cc)
+
+comb_med_table <- purrr::imap_dfr(comb_med_results, function(res, nm) {
+  cbind(Track = "Combined+Medication", Model = nm, res$metrics, AUPRC = get_auprc(comb_med_probs[[nm]], truth_cc))
+})
+
+## Compare against section 14's Combined (species+clinical, no medication) track
+comb_only_table <- comparison_table %>% filter(Track == "Combined") %>% mutate(Track = as.character(Track))
+
+combined_medication_comparison <- bind_rows(comb_only_table, comb_med_table) %>%
+  mutate(Track = factor(Track, levels = c("Combined","Combined+Medication"))) %>%
+  arrange(Model, Track)
+write_csv(combined_medication_comparison, file.path(OUT_DIR, "combined_medication_comparison.csv"))
+print(combined_medication_comparison)
+
+comb_med_comparisons <- list(
+  list(name = "Combined+Medication vs Combined -- RF",      model = "RF"),
+  list(name = "Combined+Medication vs Combined -- XGBoost", model = "XGBoost")
+)
+combined_medication_deltas <- purrr::map_dfr(comb_med_comparisons, function(cmp) {
+  roc_a <- comb_med_results[[cmp$model]]$roc
+  roc_b <- track_results[[paste0("Combined__", cmp$model)]]$roc
+  auc_part   <- delong_auc_diff(roc_a, roc_b)
+  auprc_part <- bootstrap_auprc_diff(comb_med_probs[[cmp$model]], track_probs[[paste0("Combined__", cmp$model)]], truth_cc)
+  cbind(Comparison = cmp$name, auc_part, auprc_part)
+})
+write_csv(combined_medication_deltas, file.path(OUT_DIR, "combined_medication_deltas.csv"))
+print(combined_medication_deltas)
+
+## ---- 15c. Species importance: medicated-included vs. untreated-only RF ----
+## Both are Random Forest fits on the identical 80-species panel (models$RF =
+## full cohort incl. medicated patients; fit_rf_unt = metformin-/PPI-naive
+## subset from 15a), so varImp() rankings are directly comparable. Species
+## appearing in one model's top 20 but not the other's are candidate "drug
+## signature vs. disease signature" taxa -- their apparent importance may
+## partly reflect medication use rather than IHD status itself.
+top20_full <- varImp(models$RF)$importance %>% as.data.frame() %>%
+  tibble::rownames_to_column("Feature") %>% arrange(desc(Overall)) %>% dplyr::slice_head(n = 20) %>% pull(Feature)
+top20_unt  <- varImp(fit_rf_unt)$importance %>% as.data.frame() %>%
+  tibble::rownames_to_column("Feature") %>% arrange(desc(Overall)) %>% dplyr::slice_head(n = 20) %>% pull(Feature)
+
+jaccard_top20 <- length(intersect(top20_full, top20_unt)) / length(union(top20_full, top20_unt))
+only_full <- setdiff(top20_full, top20_unt)
+only_unt  <- setdiff(top20_unt, top20_full)
+
+cat("\nTop-20 RF species importance overlap (medicated-included vs. untreated-only):\n")
+cat("Jaccard index:", round(jaccard_top20, 3), "\n")
+
+species_importance_comparison <- data.frame(Feature = union(top20_full, top20_unt)) %>%
+  mutate(In_medicated_included_top20 = Feature %in% top20_full,
+         In_untreated_only_top20     = Feature %in% top20_unt,
+         Category = case_when(
+           In_medicated_included_top20 & In_untreated_only_top20  ~ "Consistent (both)",
+           In_medicated_included_top20 & !In_untreated_only_top20 ~ "Medicated-included only (candidate drug signature)",
+           !In_medicated_included_top20 & In_untreated_only_top20 ~ "Untreated-only only (masked in full cohort)"
+         )) %>%
+  arrange(desc(In_medicated_included_top20), desc(In_untreated_only_top20))
+
+write_csv(species_importance_comparison, file.path(OUT_DIR, "species_importance_drug_vs_disease.csv"))
+print(species_importance_comparison)
+
+drug_signature_summary <- c(
+  sprintf("Top-20 RF species-importance Jaccard overlap (medicated-included vs. untreated-only): %.3f", jaccard_top20),
+  "",
+  "Species in the FULL-COHORT (medicated-included) top 20 but NOT in the untreated-only top 20",
+  "(candidate drug-signature species -- their apparent importance may partly reflect medication use):",
+  paste0("  - ", only_full),
+  "",
+  "Species in the UNTREATED-ONLY top 20 but NOT in the full-cohort top 20",
+  "(importance possibly masked/diluted by medication effects in the full cohort):",
+  paste0("  - ", only_unt)
+)
+writeLines(drug_signature_summary, file.path(OUT_DIR, "drug_signature_summary.txt"))
+
+cat("\nSection 15 outputs written to:", normalizePath(OUT_DIR), "\n")
+
+## =============================================================================
+## ---- 16. Group-stratified analysis (HC vs IHD / UMMC vs IHD / MMC vs IHD) --
+## Extends the binary IHD372-vs-control comparison beyond the pre-filtered
+## HC275 control group to two additional control definitions confirmed in
+## metagenomics.csv / microbiome_data_complete.csv's `Status` column
+## (8 categories: ACS112, CIHD158, HC275, HF102, IHD372, MMC269, MMC372,
+## UMCC222 -- ACS112+CIHD158+HF102 = 372 = IHD372's subgroups):
+##   - UMCC222: unmedicated metabolically-matched controls ("UMMC")
+##   - MMC269:  metabolically-matched controls (BMI/T2D-matched). The other
+##              "MMC372" label is NOT a disjoint cohort -- ID-overlap checks
+##              confirmed MMC372 = MMC269 plus 103 people who are ALSO HC275
+##              (100% non-diabetic, i.e. drawn straight from the healthy
+##              pool), so MMC269 was chosen to keep this track genuinely
+##              independent of Track 1.
+## Species data is re-sourced from microbiome_data_complete.csv (the
+## unfiltered ID/Status-keyed superset -- confirmed 729/729 identical species
+## columns to microbiome_cvd_data.csv, and a 647/647 exact match to the
+## existing HC275/IHD372 cohort). Clinical covariates are re-sourced from
+## metagenomics.csv (renamed to match section 14's convention) for ALL THREE
+## tracks uniformly, INCLUDING Track 1 -- Track 1 is fully recomputed here
+## rather than reusing section 14's metadata.csv-sourced numbers, so all
+## three tracks are methodologically identical.
+##
+## Each track gets its OWN train/test split and its OWN 80-species LASSO
+## panel (no cross-track reuse) via run_group_track() below, mirroring
+## sections 3/7/13/14's already-established patterns (same seed policy, same
+## trainControl/xgb_grid tuning grids, same leakage-free split-before-
+## selection order, same DeLong/bootstrap comparison machinery from section
+## 14) but restricted to RF and XGBoost only (from the finalized 6-model
+## roster: RF, XGBoost, SVM, ElasticNet, sPLSDA, NaiveBayes -- the Stacked
+## ensemble has been removed from the pipeline entirely) to keep three-track
+## runtime tractable.
+## =============================================================================
+message("\n==== Section 16: Group-stratified analysis (HC/UMMC/MMC vs IHD) ====")
+
+GROUP_OUT_DIR <- file.path(OUT_DIR, "group_stratified")
+dir.create(GROUP_OUT_DIR, showWarnings = FALSE, recursive = TRUE)
+
+species_complete <- read_csv("microbiome_data_complete.csv", show_col_types = FALSE) %>%
+  dplyr::rename(sample = ID)
+
+if (TRANSFORM == "log1p") {
+  species_complete <- species_complete %>% dplyr::mutate(dplyr::across(-c(sample, Status), log1p))
+  message("log1p applied to all species columns of species_complete.")
+}
+
+## The BMI column name in metagenomics.csv contains a Unicode superscript-2
+## ("BMI (kg/m²)"). On this R session, that byte sequence isn't just hard to
+## type into the .R source -- it can't be represented internally at all
+## ("unable to translate ... to a wide string"), so even a runtime regex
+## match against the column name fails. Selected by position instead (column
+## 14, verified via the plain-ASCII neighbors at 13/15 rather than by name)
+## and pulled out as a plain vector so dplyr's NSE never has to touch the
+## problem string.
+metagenomics_raw <- read_csv("metagenomics.csv", show_col_types = FALSE)
+stopifnot(names(metagenomics_raw)[13] == "Age (years)",
+          names(metagenomics_raw)[15] == "Waist circumference (cm)")
+bmi_vec <- metagenomics_raw[[14]]
+stopifnot(is.numeric(bmi_vec), all(bmi_vec[!is.na(bmi_vec)] > 10 & bmi_vec[!is.na(bmi_vec)] < 80))
+
+clinical_renamed <- metagenomics_raw %>%
+  transmute(sample = ID, Status = Status,
+            age = `Age (years)`, bmi = bmi_vec,
+            waist = `Waist circumference (cm)`,
+            triglycerides = `Fasting plasma triglycerides (mmol/L)`,
+            CRP = `Fasting plasma CRP (mg/L)`, HbA1c = `HbA1c (%)`,
+            sbp = `Systolic blood pressure (mmHg)`, dbp = `Diastolic blood pressure (mmHg)`,
+            physical_activity = `Physical activity (h/week)`,
+            gender = factor(Gender), diabetes = factor(`Diabetic status`))
+
+run_group_track <- function(track_name, control_status, case_status = "IHD372") {
+  message("\n---- Track: ", track_name, " (", control_status, " vs ", case_status, ") ----")
+  track_dir <- file.path(GROUP_OUT_DIR, track_name)
+  dir.create(track_dir, showWarnings = FALSE, recursive = TRUE)
+
+  ## ---- 16a. Track-specific data subset ---------------------------------------
+  clean_data_t <- species_complete %>%
+    filter(Status %in% c(control_status, case_status)) %>%
+    mutate(group = factor(Status, levels = c(control_status, case_status))) %>%
+    dplyr::select(-Status) %>%
+    dplyr::relocate(group, .after = sample) %>%
+    na.omit()
+  cat("[", track_name, "] clean dimensions:", dim(clean_data_t), "\n")
+  print(table(clean_data_t$group))
+
+  ## ---- 16b. Track-specific train/test split (own leakage-free split) --------
+  set.seed(2026)
+  train_idx_t  <- createDataPartition(clean_data_t$group, p = TRAIN_PROP, list = FALSE)
+  train_full_t <- clean_data_t[train_idx_t, ]
+  test_full_t  <- clean_data_t[-train_idx_t, ]
+  cat("[", track_name, "] Training set:\n"); print(table(train_full_t$group))
+  cat("[", track_name, "] Testing set:\n");  print(table(test_full_t$group))
+
+  X_train_full_t <- train_full_t[, -c(1,2)]
+  Y_train_bin_t  <- ifelse(train_full_t$group == case_status, 1, 0)
+
+  ## ---- 16c. Track-specific LASSO bootstrap species selection -----------------
+  boot_selection_t <- matrix(0, nrow = N_BOOT, ncol = ncol(X_train_full_t),
+                              dimnames = list(NULL, colnames(X_train_full_t)))
+  set.seed(2026)
+  pb_t <- txtProgressBar(min = 0, max = N_BOOT, style = 3)
+  for (b in seq_len(N_BOOT)) {
+    boot_rows <- sample(seq_len(nrow(X_train_full_t)), replace = TRUE)
+    Xb <- as.matrix(X_train_full_t[boot_rows, ])
+    Yb <- Y_train_bin_t[boot_rows]
+    cvfit <- tryCatch(cv.glmnet(Xb, Yb, family = "binomial", alpha = 1, nfolds = 5), error = function(e) NULL)
+    if (is.null(cvfit)) { setTxtProgressBar(pb_t, b); next }
+    sel <- predict(cvfit, s = "lambda.min", type = "nonzero")[[1]]
+    if (length(sel)) boot_selection_t[b, sel] <- 1
+    setTxtProgressBar(pb_t, b)
+  }
+  close(pb_t)
+
+  selection_freq_t <- sort(colMeans(boot_selection_t), decreasing = TRUE)
+  feature_stability_t <- data.frame(Feature = names(selection_freq_t),
+                                     SelectionFrequency = as.numeric(selection_freq_t))
+  write_csv(feature_stability_t, file.path(track_dir, "feature_selection_stability.csv"))
+
+  n_feats_t <- min(TOP_N_FEATS, length(selection_freq_t))
+  selected_features_t <- names(selection_freq_t)[seq_len(n_feats_t)]
+
+  p_stability_t <- feature_stability_t %>%
+    dplyr::slice_head(n = 30) %>%
+    mutate(Feature = factor(Feature, levels = rev(Feature))) %>%
+    ggplot(aes(x = SelectionFrequency, y = Feature)) +
+    geom_col(fill = "#3B528B") +
+    scale_x_continuous(labels = percent_format(), limits = c(0,1)) +
+    labs(title = paste0("Top 30 features by LASSO selection frequency -- ", track_name),
+         subtitle = paste0(N_BOOT, " bootstrap resamples of the training set only"),
+         x = "Selection frequency", y = NULL)
+  ggsave(file.path(track_dir, "feature_stability.png"), p_stability_t, width = 8, height = 8, dpi = 300)
+
+  train_sel_t <- train_full_t %>% dplyr::select(group, all_of(selected_features_t))
+  test_sel_t  <- test_full_t  %>% dplyr::select(group, all_of(selected_features_t))
+
+  ## ---- 16d. Species-only: RF, XGBoost -----------------------------------------
+  grid_rf_sp_t <- expand.grid(mtry = unique(pmax(2, pmin(c(2, 5, floor(sqrt(TOP_N_FEATS))), n_feats_t))))
+
+  set.seed(2026)
+  fit_rf_t <- caret::train(group ~ ., data = train_sel_t, method = "rf", metric = "ROC",
+                            preProc = c("center","scale"), trControl = ctrl, tuneGrid = grid_rf_sp_t)
+
+  dtrain_sp_t <- xgb.DMatrix(data.matrix(train_sel_t[,-1]), label = ifelse(train_sel_t$group == case_status, 1, 0))
+  set.seed(2026)
+  message(">> [", track_name, "] Tuning species-only XGBoost via native xgb.cv ...")
+  xgb_tuning_sp_t <- purrr::pmap_dfr(xgb_grid, function(max_depth, eta, subsample, colsample_bytree, min_child_weight, gamma) {
+    cvres <- xgb.cv(params = list(max_depth = max_depth, eta = eta, subsample = subsample, colsample_bytree = colsample_bytree, min_child_weight = min_child_weight, gamma = gamma, objective = "binary:logistic", eval_metric = "auc", nthread = 1), data = dtrain_sp_t, nrounds = 150, nfold = N_FOLDS, early_stopping_rounds = 15, maximize = TRUE, verbose = 0)
+    best_iter <- cvres$best_iteration
+    if (is.null(best_iter) || length(best_iter) == 0) best_iter <- which.max(cvres$evaluation_log$test_auc_mean)
+    data.frame(max_depth = max_depth, eta = eta, subsample = subsample, colsample_bytree = colsample_bytree, min_child_weight = min_child_weight, gamma = gamma, nrounds = best_iter, mean_test_auc = cvres$evaluation_log$test_auc_mean[best_iter])
+  })
+  best_xgb_sp_t <- xgb_tuning_sp_t %>% arrange(desc(mean_test_auc)) %>% dplyr::slice(1)
+  fit_xgb_t <- xgb.train(
+    params = list(max_depth = best_xgb_sp_t$max_depth, eta = best_xgb_sp_t$eta, subsample = best_xgb_sp_t$subsample,
+                  colsample_bytree = best_xgb_sp_t$colsample_bytree, min_child_weight = best_xgb_sp_t$min_child_weight,
+                  gamma = best_xgb_sp_t$gamma, objective = "binary:logistic", nthread = 1),
+    data = dtrain_sp_t, nrounds = best_xgb_sp_t$nrounds
+  )
+
+  rf_prob_test_t    <- predict(fit_rf_t, test_sel_t, type = "prob")[, case_status]
+  xgb_prob_test_t   <- predict(fit_xgb_t, xgb.DMatrix(data.matrix(test_sel_t[,-1])))
+
+  ## ---- 16e. Clinical-only + Combined: complete-case join to metagenomics.csv -
+  clin_join_t <- clinical_renamed %>%
+    filter(Status %in% c(control_status, case_status)) %>%
+    dplyr::select(-Status) %>%
+    filter(complete.cases(dplyr::select(., -sample)))
+
+  train_cc_ids_t <- intersect(train_full_t$sample, clin_join_t$sample)
+  test_cc_ids_t  <- intersect(test_full_t$sample,  clin_join_t$sample)
+  cat("[", track_name, "] Complete-case clinical rows: train", length(train_cc_ids_t), "of", nrow(train_full_t),
+      " / test", length(test_cc_ids_t), "of", nrow(test_full_t), "\n")
+
+  train_clin_t <- train_full_t %>% dplyr::filter(sample %in% train_cc_ids_t) %>%
+    dplyr::select(sample, group) %>% dplyr::left_join(clin_join_t, by = "sample") %>% dplyr::select(-sample)
+  test_clin_t  <- test_full_t  %>% dplyr::filter(sample %in% test_cc_ids_t)  %>%
+    dplyr::select(sample, group) %>% dplyr::left_join(clin_join_t, by = "sample") %>% dplyr::select(-sample)
+
+  train_comb_t <- train_sel_t %>% mutate(sample = train_full_t$sample) %>%
+    dplyr::filter(sample %in% train_cc_ids_t) %>% dplyr::left_join(clin_join_t, by = "sample") %>% dplyr::select(-sample)
+  test_comb_t  <- test_sel_t  %>% mutate(sample = test_full_t$sample) %>%
+    dplyr::filter(sample %in% test_cc_ids_t)  %>% dplyr::left_join(clin_join_t, by = "sample") %>% dplyr::select(-sample)
+
+  test_mask_cc_t <- test_full_t$sample %in% test_cc_ids_t
+  test_sel_cc_t  <- test_sel_t[test_mask_cc_t, ]
+
+  stopifnot(identical(as.character(test_clin_t$group), as.character(test_comb_t$group)),
+            identical(as.character(test_clin_t$group), as.character(test_sel_cc_t$group)))
+  truth_cc_t <- test_clin_t$group
+
+  ## Rescore species-only models on the complete-case test subset so they're
+  ## paired with Clinical-only/Combined for the DeLong comparisons below.
+  rf_prob_test_cc_t    <- predict(fit_rf_t, test_sel_cc_t, type = "prob")[, case_status]
+  xgb_prob_test_cc_t   <- predict(fit_xgb_t, xgb.DMatrix(data.matrix(test_sel_cc_t[,-1])))
+
+  ## ---- 16f. Clinical-only: RF, XGBoost -----------------------------------------
+  p_clin_t       <- ncol(train_clin_t) - 1
+  grid_rf_clin_t <- expand.grid(mtry = unique(pmax(2, c(2, 5, floor(sqrt(p_clin_t))))))
+
+  set.seed(2026)
+  fit_clin_rf_t <- caret::train(group ~ ., data = train_clin_t, method = "rf", metric = "ROC",
+                                 preProc = c("center","scale"), trControl = ctrl, tuneGrid = grid_rf_clin_t)
+
+  make_xgb_matrix_clin_t <- function(df) {
+    df %>%
+      mutate(gender_Male = ifelse(gender == "Male", 1, 0),
+             diabetes_Yes = ifelse(diabetes == "Yes", 1, 0)) %>%
+      dplyr::select(-group, -gender, -diabetes) %>%
+      data.matrix()
+  }
+  Xtr_clin_t    <- make_xgb_matrix_clin_t(train_clin_t)
+  Xte_clin_t    <- make_xgb_matrix_clin_t(test_clin_t)
+  dtrain_clin_t <- xgb.DMatrix(Xtr_clin_t, label = ifelse(train_clin_t$group == case_status, 1, 0))
+
+  set.seed(2026)
+  message(">> [", track_name, "] Tuning clinical-only XGBoost via native xgb.cv ...")
+  xgb_tuning_clin_t <- purrr::pmap_dfr(xgb_grid, function(max_depth, eta, subsample, colsample_bytree, min_child_weight, gamma) {
+    cvres <- xgb.cv(params = list(max_depth = max_depth, eta = eta, subsample = subsample, colsample_bytree = colsample_bytree, min_child_weight = min_child_weight, gamma = gamma, objective = "binary:logistic", eval_metric = "auc", nthread = 1), data = dtrain_clin_t, nrounds = 150, nfold = N_FOLDS, early_stopping_rounds = 15, maximize = TRUE, verbose = 0)
+    best_iter <- cvres$best_iteration
+    if (is.null(best_iter) || length(best_iter) == 0) best_iter <- which.max(cvres$evaluation_log$test_auc_mean)
+    data.frame(max_depth = max_depth, eta = eta, subsample = subsample, colsample_bytree = colsample_bytree, min_child_weight = min_child_weight, gamma = gamma, nrounds = best_iter, mean_test_auc = cvres$evaluation_log$test_auc_mean[best_iter])
+  })
+  best_xgb_clin_t <- xgb_tuning_clin_t %>% arrange(desc(mean_test_auc)) %>% dplyr::slice(1)
+
+  fit_clin_xgb_t <- xgb.train(
+    params = list(max_depth = best_xgb_clin_t$max_depth, eta = best_xgb_clin_t$eta,
+                  subsample = best_xgb_clin_t$subsample, colsample_bytree = best_xgb_clin_t$colsample_bytree,
+                  min_child_weight = best_xgb_clin_t$min_child_weight, gamma = best_xgb_clin_t$gamma,
+                  objective = "binary:logistic", nthread = 1),
+    data = dtrain_clin_t, nrounds = best_xgb_clin_t$nrounds
+  )
+
+  clin_rf_prob_test_t    <- predict(fit_clin_rf_t, test_clin_t, type = "prob")[, case_status]
+  clin_xgb_prob_test_t   <- predict(fit_clin_xgb_t, xgb.DMatrix(Xte_clin_t))
+
+  ## ---- 16g. Combined (species + clinical): RF, XGBoost -------------------------
+  p_comb_t       <- ncol(train_comb_t) - 1
+  grid_rf_comb_t <- expand.grid(mtry = unique(pmax(2, c(2, 5, floor(sqrt(p_comb_t))))))
+
+  set.seed(2026)
+  fit_comb_rf_t <- caret::train(group ~ ., data = train_comb_t, method = "rf", metric = "ROC",
+                                 preProc = c("center","scale"), trControl = ctrl, tuneGrid = grid_rf_comb_t)
+
+  make_xgb_matrix_comb_t <- function(df) {
+    df %>%
+      mutate(gender_Male = ifelse(gender == "Male", 1, 0),
+             diabetes_Yes = ifelse(diabetes == "Yes", 1, 0)) %>%
+      dplyr::select(-group, -gender, -diabetes) %>%
+      data.matrix()
+  }
+  Xtr_comb_t    <- make_xgb_matrix_comb_t(train_comb_t)
+  Xte_comb_t    <- make_xgb_matrix_comb_t(test_comb_t)
+  dtrain_comb_t <- xgb.DMatrix(Xtr_comb_t, label = ifelse(train_comb_t$group == case_status, 1, 0))
+
+  set.seed(2026)
+  message(">> [", track_name, "] Tuning combined XGBoost via native xgb.cv ...")
+  xgb_tuning_comb_t <- purrr::pmap_dfr(xgb_grid, function(max_depth, eta, subsample, colsample_bytree, min_child_weight, gamma) {
+    cvres <- xgb.cv(params = list(max_depth = max_depth, eta = eta, subsample = subsample, colsample_bytree = colsample_bytree, min_child_weight = min_child_weight, gamma = gamma, objective = "binary:logistic", eval_metric = "auc", nthread = 1), data = dtrain_comb_t, nrounds = 150, nfold = N_FOLDS, early_stopping_rounds = 15, maximize = TRUE, verbose = 0)
+    best_iter <- cvres$best_iteration
+    if (is.null(best_iter) || length(best_iter) == 0) best_iter <- which.max(cvres$evaluation_log$test_auc_mean)
+    data.frame(max_depth = max_depth, eta = eta, subsample = subsample, colsample_bytree = colsample_bytree, min_child_weight = min_child_weight, gamma = gamma, nrounds = best_iter, mean_test_auc = cvres$evaluation_log$test_auc_mean[best_iter])
+  })
+  best_xgb_comb_t <- xgb_tuning_comb_t %>% arrange(desc(mean_test_auc)) %>% dplyr::slice(1)
+
+  fit_comb_xgb_t <- xgb.train(
+    params = list(max_depth = best_xgb_comb_t$max_depth, eta = best_xgb_comb_t$eta,
+                  subsample = best_xgb_comb_t$subsample, colsample_bytree = best_xgb_comb_t$colsample_bytree,
+                  min_child_weight = best_xgb_comb_t$min_child_weight, gamma = best_xgb_comb_t$gamma,
+                  objective = "binary:logistic", nthread = 1),
+    data = dtrain_comb_t, nrounds = best_xgb_comb_t$nrounds
+  )
+
+  comb_rf_prob_test_t    <- predict(fit_comb_rf_t, test_comb_t, type = "prob")[, case_status]
+  comb_xgb_prob_test_t   <- predict(fit_comb_xgb_t, xgb.DMatrix(Xte_comb_t))
+
+  ## ---- 16h. Comparison + DeLong/bootstrap delta tables (reuses section 14's
+  ## get_metrics_from_prob()/get_auprc()/delong_auc_diff()/bootstrap_auprc_diff())
+  track_probs_t <- list(
+    "Clinical-only__RF"      = clin_rf_prob_test_t,
+    "Clinical-only__XGBoost" = clin_xgb_prob_test_t,
+    "Species-only__RF"       = rf_prob_test_cc_t,
+    "Species-only__XGBoost"  = xgb_prob_test_cc_t,
+    "Combined__RF"           = comb_rf_prob_test_t,
+    "Combined__XGBoost"      = comb_xgb_prob_test_t
+  )
+  track_results_t <- lapply(track_probs_t, get_metrics_from_prob, truth_factor = truth_cc_t, positive = case_status)
+
+  comparison_table_t <- purrr::imap_dfr(track_results_t, function(res, nm) {
+    parts <- strsplit(nm, "__")[[1]]
+    cbind(Feature_set = parts[1], Model = parts[2], res$metrics,
+          AUPRC = get_auprc(track_probs_t[[nm]], truth_cc_t, positive = case_status))
+  }) %>%
+    mutate(Feature_set = factor(Feature_set, levels = c("Clinical-only","Species-only","Combined")),
+           Track = track_name) %>%
+    arrange(Feature_set, desc(AUC))
+
+  comparisons_t <- list(
+    list(name = "Combined-RF vs Clinical-only-RF",               a = "Combined__RF",      b = "Clinical-only__RF"),
+    list(name = "Combined-XGBoost vs Clinical-only-XGBoost",     a = "Combined__XGBoost", b = "Clinical-only__XGBoost"),
+    list(name = "Combined-RF vs Species-only-RF",                a = "Combined__RF",      b = "Species-only__RF"),
+    list(name = "Combined-XGBoost vs Species-only-XGBoost",      a = "Combined__XGBoost", b = "Species-only__XGBoost"),
+    list(name = "Species-only-RF vs Clinical-only-RF",           a = "Species-only__RF",      b = "Clinical-only__RF"),
+    list(name = "Species-only-XGBoost vs Clinical-only-XGBoost", a = "Species-only__XGBoost", b = "Clinical-only__XGBoost")
+  )
+  delta_table_t <- purrr::map_dfr(comparisons_t, function(cmp) {
+    auc_part   <- delong_auc_diff(track_results_t[[cmp$a]]$roc, track_results_t[[cmp$b]]$roc)
+    auprc_part <- bootstrap_auprc_diff(track_probs_t[[cmp$a]], track_probs_t[[cmp$b]], truth_cc_t, positive = case_status)
+    cbind(Track = track_name, Comparison = cmp$name, auc_part, auprc_part)
+  })
+
+  write_csv(comparison_table_t, file.path(track_dir, "clinical_species_combined_comparison.csv"))
+  write_csv(delta_table_t,      file.path(track_dir, "clinical_species_combined_deltas.csv"))
+  print(comparison_table_t)
+  print(delta_table_t)
+
+  message(">> [", track_name, "] done. n_train=", nrow(train_full_t), " n_test=", nrow(test_full_t))
+
+  ## Also return the raw split/selection objects (not just the summary
+  ## tables) so section 17's panel-size/Boruta sweep can reuse this track's
+  ## EXACT train/test split and LASSO selection frequencies rather than
+  ## re-deriving them -- guarantees the sweep's "LASSO-80" baseline is
+  ## identical to what this section already computed and reported.
+  list(comparison = comparison_table_t, deltas = delta_table_t,
+       n_train = nrow(train_full_t), n_test = nrow(test_full_t),
+       control_status = control_status, case_status = case_status,
+       train_full_t = train_full_t, test_full_t = test_full_t,
+       selection_freq_t = selection_freq_t, selected_features_t = selected_features_t,
+       clin_join_t = clin_join_t, train_cc_ids_t = train_cc_ids_t, test_cc_ids_t = test_cc_ids_t)
+}
+
+## ---- 16i. Run all three tracks and aggregate -------------------------------
+track_HC   <- run_group_track("HC_vs_IHD",   control_status = "HC275")
+track_UMMC <- run_group_track("UMMC_vs_IHD", control_status = "UMCC222")
+track_MMC  <- run_group_track("MMC_vs_IHD",  control_status = "MMC269")
+
+group_stratified_summary <- bind_rows(track_HC$comparison, track_UMMC$comparison, track_MMC$comparison) %>%
+  mutate(Track = factor(Track, levels = c("HC_vs_IHD","UMMC_vs_IHD","MMC_vs_IHD")),
+         AUC_CI = sprintf("%.3f (%.3f-%.3f)", AUC, AUC_lower, AUC_upper)) %>%
+  dplyr::select(Track, Model, Feature_set, AUC, AUC_lower, AUC_upper, AUC_CI, Accuracy, Brier,
+                Sensitivity, Specificity, AUPRC) %>%
+  arrange(Track, desc(AUC))
+
+write_csv(group_stratified_summary, file.path(GROUP_OUT_DIR, "group_stratified_summary.csv"))
+print(group_stratified_summary)
+
+group_stratified_deltas <- bind_rows(track_HC$deltas, track_UMMC$deltas, track_MMC$deltas)
+write_csv(group_stratified_deltas, file.path(GROUP_OUT_DIR, "group_stratified_deltas.csv"))
+
+## Grouped bar chart: AUC by Model x Feature_set, faceted by Track
+p_group_strat <- group_stratified_summary %>%
+  ggplot(aes(x = Model, y = AUC, fill = Feature_set)) +
+  geom_col(position = position_dodge(0.7), width = 0.65) +
+  geom_errorbar(aes(ymin = AUC_lower, ymax = AUC_upper),
+                position = position_dodge(0.7), width = 0.2, linewidth = 0.4) +
+  geom_text(aes(label = sprintf("%.2f", AUC)),
+            position = position_dodge(0.7), vjust = -1.6, size = 2.6) +
+  facet_wrap(~Track, ncol = 1) +
+  scale_fill_manual(values = c("Clinical-only" = "grey60", "Species-only" = "#3B528B", "Combined" = "#B2182B")) +
+  coord_cartesian(ylim = c(0, 1)) +
+  labs(title = "AUC by feature set across group-stratified comparisons",
+       subtitle = "HC vs. IHD | UMMC (UMCC222) vs. IHD | MMC (MMC269) vs. IHD -- error bars: DeLong 95% CI",
+       x = NULL, y = "AUC") +
+  theme(axis.text.x = element_text(angle = 40, hjust = 1))
+
+ggsave(file.path(GROUP_OUT_DIR, "group_stratified_auc_panel.png"), p_group_strat,
+       width = 9, height = 12, dpi = 300)
+
+cat("\nSection 16 outputs written to:", normalizePath(GROUP_OUT_DIR), "\n")
+
+## =============================================================================
+## ---- 17. Panel-size and feature-selection sensitivity sweep ---------------
+## For RF, XGBoost, and ElasticNet (the regularized-linear counterpoint to the
+## two tree/boosting methods -- the third model chosen from the finalized
+## 6-model roster) across all three group-stratified tracks:
+##   a) Panel-size sweep: top 20/40/80/160/320 species by LASSO selection
+##      frequency (reusing each track's already-computed selection_freq_t
+##      from section 16 -- no re-selection), plus a "present in >=10% of
+##      training samples, no pre-filtering" condition, for both species-only
+##      and combined (species+clinical) feature sets.
+##   b) A Boruta-selected alternative species panel (species-only only),
+##      refit on the same 3 models, with Jaccard overlap against each
+##      track's LASSO-80 panel (`selected_features_t`).
+## Reuses each track's EXACT train/test split (train_full_t/test_full_t,
+## returned from section 16's run_group_track()) -- no re-splitting, and the
+## same seed policy / DeLong-compatible AUC CI (via get_metrics_from_prob())
+## as the rest of the pipeline.
+## =============================================================================
+message("\n==== Section 17: Panel-size and feature-selection sensitivity sweep ====")
+
+SWEEP_OUT_DIR <- file.path(GROUP_OUT_DIR, "feature_selection_sensitivity")
+dir.create(SWEEP_OUT_DIR, showWarnings = FALSE, recursive = TRUE)
+
+SWEEP_MODELS <- c("RF", "XGBoost", "ElasticNet")
+PANEL_SIZES  <- c(20, 40, 80, 160, 320)
+
+group_tracks <- list(HC_vs_IHD = track_HC, UMMC_vs_IHD = track_UMMC, MMC_vs_IHD = track_MMC)
+
+## ---- 17-helper: dummy-encode any factor columns (gender/diabetes, for the
+## combined feature set) so the same data frame can feed both caret (handles
+## factors natively) and xgb.DMatrix (needs a plain numeric matrix).
+make_xgb_matrix_generic <- function(df) {
+  df_x <- df %>% dplyr::select(-group)
+  factor_cols <- names(df_x)[sapply(df_x, is.factor)]
+  for (fc in factor_cols) {
+    lv <- levels(df_x[[fc]])
+    stopifnot(length(lv) == 2)
+    df_x[[paste0(fc, "_", lv[2])]] <- ifelse(df_x[[fc]] == lv[2], 1, 0)
+    df_x[[fc]] <- NULL
+  }
+  data.matrix(df_x)
+}
+
+## ---- 17-helper: fit ONE model on a train/test data-frame pair and return
+## AUC (+ 95% CI), Accuracy, Brier. Generalizes the RF/XGBoost/ElasticNet
+## fitting patterns already established in sections 7/14/16 to an arbitrary
+## predictor set (any panel size, species-only or combined).
+fit_score_one <- function(model_name, train_df, test_df, positive = "IHD372") {
+  p <- ncol(train_df) - 1
+  if (model_name == "RF") {
+    grid <- expand.grid(mtry = unique(pmax(2, pmin(c(2, 5, floor(sqrt(p))), p))))
+    set.seed(2026)
+    fit <- caret::train(group ~ ., data = train_df, method = "rf", metric = "ROC",
+                         preProc = c("center","scale"), trControl = ctrl, tuneGrid = grid)
+    prob <- predict(fit, test_df, type = "prob")[, positive]
+  } else if (model_name == "ElasticNet") {
+    set.seed(2026)
+    fit <- caret::train(group ~ ., data = train_df, method = "glmnet", metric = "ROC",
+                         preProc = c("center","scale"), trControl = ctrl, tuneGrid = grid_glmnet)
+    prob <- predict(fit, test_df, type = "prob")[, positive]
+  } else if (model_name == "XGBoost") {
+    Xtr <- make_xgb_matrix_generic(train_df)
+    Xte <- make_xgb_matrix_generic(test_df)
+    ytr <- ifelse(train_df$group == positive, 1, 0)
+    dtr <- xgb.DMatrix(Xtr, label = ytr)
+    set.seed(2026)
+    tuning <- purrr::pmap_dfr(xgb_grid, function(max_depth, eta, subsample, colsample_bytree, min_child_weight, gamma) {
+      cvres <- xgb.cv(params = list(max_depth = max_depth, eta = eta, subsample = subsample, colsample_bytree = colsample_bytree, min_child_weight = min_child_weight, gamma = gamma, objective = "binary:logistic", eval_metric = "auc", nthread = 1), data = dtr, nrounds = 150, nfold = N_FOLDS, early_stopping_rounds = 15, maximize = TRUE, verbose = 0)
+      best_iter <- cvres$best_iteration
+      if (is.null(best_iter) || length(best_iter) == 0) best_iter <- which.max(cvres$evaluation_log$test_auc_mean)
+      data.frame(max_depth = max_depth, eta = eta, subsample = subsample, colsample_bytree = colsample_bytree, min_child_weight = min_child_weight, gamma = gamma, nrounds = best_iter, mean_test_auc = cvres$evaluation_log$test_auc_mean[best_iter])
+    })
+    best <- tuning %>% arrange(desc(mean_test_auc)) %>% dplyr::slice(1)
+    fit <- xgb.train(params = list(max_depth = best$max_depth, eta = best$eta, subsample = best$subsample,
+                                    colsample_bytree = best$colsample_bytree, min_child_weight = best$min_child_weight,
+                                    gamma = best$gamma, objective = "binary:logistic", nthread = 1),
+                      data = dtr, nrounds = best$nrounds)
+    prob <- predict(fit, xgb.DMatrix(Xte))
+  } else {
+    stop("Unknown model_name: ", model_name)
+  }
+  res <- get_metrics_from_prob(prob, test_df$group, positive = positive)
+  data.frame(AUC = res$metrics$AUC, AUC_lower = res$metrics$AUC_lower, AUC_upper = res$metrics$AUC_upper,
+             Accuracy = res$metrics$Accuracy, Brier = res$metrics$Brier)
+}
+
+## ---- 17-helper: build the "combined" (species panel + clinical) train/test
+## pair for an arbitrary species panel, reusing a track's already-computed
+## complete-case clinical join (clin_join_t/train_cc_ids_t/test_cc_ids_t).
+build_combined <- function(gt, panel) {
+  train_sp <- gt$train_full_t %>% dplyr::select(sample, group, all_of(panel))
+  test_sp  <- gt$test_full_t  %>% dplyr::select(sample, group, all_of(panel))
+  train_comb <- train_sp %>% dplyr::filter(sample %in% gt$train_cc_ids_t) %>%
+    dplyr::left_join(gt$clin_join_t, by = "sample") %>% dplyr::select(-sample)
+  test_comb  <- test_sp  %>% dplyr::filter(sample %in% gt$test_cc_ids_t)  %>%
+    dplyr::left_join(gt$clin_join_t, by = "sample") %>% dplyr::select(-sample)
+  list(train = train_comb, test = test_comb)
+}
+
+## =============================================================================
+## 17a. Panel-size sweep
+## =============================================================================
+sweep_rows <- list()
+
+for (trk_name in names(group_tracks)) {
+  gt <- group_tracks[[trk_name]]
+  message("\n---- Sweep track: ", trk_name, " ----")
+
+  ## Species prevalence (fraction of TRAINING samples with abundance > 0),
+  ## computed on the full species matrix (not just the LASSO-selected 80),
+  ## for the "no pre-filtering" condition.
+  species_cols_all <- setdiff(names(gt$train_full_t), c("sample","group"))
+  prevalence <- colMeans(gt$train_full_t[, species_cols_all] > 0)
+  panel_prevalence <- names(prevalence)[prevalence >= 0.10]
+  message("   prevalence>=10% panel size: ", length(panel_prevalence), " species")
+
+  panel_defs <- c(
+    setNames(as.list(pmin(PANEL_SIZES, length(gt$selection_freq_t))), paste0("Top_", PANEL_SIZES)),
+    list(Prevalence10pct = length(panel_prevalence))
+  )
+
+  for (panel_label in names(panel_defs)) {
+    panel <- if (panel_label == "Prevalence10pct") {
+      panel_prevalence
+    } else {
+      names(gt$selection_freq_t)[seq_len(panel_defs[[panel_label]])]
+    }
+
+    train_sp <- gt$train_full_t %>% dplyr::select(group, all_of(panel))
+    test_sp  <- gt$test_full_t  %>% dplyr::select(group, all_of(panel))
+    comb     <- build_combined(gt, panel)
+
+    for (model_name in SWEEP_MODELS) {
+      message("   >> ", panel_label, " (n=", length(panel), ") | Species-only | ", model_name)
+      m_sp <- fit_score_one(model_name, train_sp, test_sp)
+      sweep_rows[[length(sweep_rows) + 1]] <- cbind(
+        Track = trk_name, Panel = panel_label, N_features = length(panel),
+        Feature_set = "Species-only", Model = model_name, m_sp)
+
+      message("   >> ", panel_label, " (n=", length(panel), ") | Combined | ", model_name)
+      m_comb <- fit_score_one(model_name, comb$train, comb$test)
+      sweep_rows[[length(sweep_rows) + 1]] <- cbind(
+        Track = trk_name, Panel = panel_label, N_features = length(panel),
+        Feature_set = "Combined", Model = model_name, m_comb)
+    }
+  }
+}
+
+panel_sweep_table <- bind_rows(sweep_rows)
+
+## =============================================================================
+## 17b. Boruta-based alternative species panel (species-only feature set)
+## =============================================================================
+boruta_rows    <- list()
+boruta_jaccard <- list()
+
+for (trk_name in names(group_tracks)) {
+  gt <- group_tracks[[trk_name]]
+  message("\n---- Boruta selection, track: ", trk_name, " ----")
+
+  set.seed(2026)
+  boruta_fit <- Boruta(x = as.matrix(gt$train_full_t[, setdiff(names(gt$train_full_t), c("sample","group"))]),
+                        y = gt$train_full_t$group,
+                        doTrace = 0, maxRuns = 100)
+  boruta_final <- TentativeRoughFix(boruta_fit)
+  panel_boruta <- getSelectedAttributes(boruta_final, withTentative = FALSE)
+  message("   Boruta-confirmed species: ", length(panel_boruta))
+
+  jacc <- length(intersect(panel_boruta, gt$selected_features_t)) / length(union(panel_boruta, gt$selected_features_t))
+  boruta_jaccard[[trk_name]] <- data.frame(
+    Track = trk_name, N_Boruta = length(panel_boruta), N_LASSO80 = length(gt$selected_features_t),
+    N_overlap = length(intersect(panel_boruta, gt$selected_features_t)), Jaccard_vs_LASSO80 = jacc)
+
+  if (length(panel_boruta) < 2) {
+    message("   !! Boruta confirmed fewer than 2 species for ", trk_name, " -- skipping model fits for this track.")
+    next
+  }
+
+  train_sp <- gt$train_full_t %>% dplyr::select(group, all_of(panel_boruta))
+  test_sp  <- gt$test_full_t  %>% dplyr::select(group, all_of(panel_boruta))
+
+  for (model_name in SWEEP_MODELS) {
+    message("   >> Boruta | Species-only | ", model_name)
+    m <- fit_score_one(model_name, train_sp, test_sp)
+    boruta_rows[[length(boruta_rows) + 1]] <- cbind(
+      Track = trk_name, Panel = "Boruta", N_features = length(panel_boruta),
+      Feature_set = "Species-only", Model = model_name, m)
+  }
+}
+
+boruta_table         <- bind_rows(boruta_rows)
+boruta_jaccard_table <- bind_rows(boruta_jaccard)
+
+write_csv(boruta_jaccard_table, file.path(SWEEP_OUT_DIR, "boruta_lasso80_jaccard.csv"))
+print(boruta_jaccard_table)
+
+## =============================================================================
+## 17c. Combine, save, and plot
+## =============================================================================
+feature_selection_sensitivity_summary <- bind_rows(panel_sweep_table, boruta_table) %>%
+  mutate(Panel = factor(Panel, levels = c(paste0("Top_", PANEL_SIZES), "Prevalence10pct", "Boruta")),
+         Track = factor(Track, levels = c("HC_vs_IHD","UMMC_vs_IHD","MMC_vs_IHD")),
+         Model = factor(Model, levels = SWEEP_MODELS)) %>%
+  arrange(Track, Feature_set, Model, Panel)
+
+write_csv(feature_selection_sensitivity_summary,
+          file.path(SWEEP_OUT_DIR, "feature_selection_sensitivity_summary.csv"))
+print(feature_selection_sensitivity_summary)
+
+## Panel-size-vs-AUC line plot, faceted by track, one line per model
+## (species-only feature set; the Boruta/prevalence points aren't on a
+## numeric panel-size axis so they're reported in the CSV/table only, not
+## on this line plot).
+p_panel_sweep <- panel_sweep_table %>%
+  filter(Feature_set == "Species-only", Panel != "Prevalence10pct") %>%
+  mutate(Panel_size = as.numeric(gsub("Top_", "", Panel))) %>%
+  ggplot(aes(x = Panel_size, y = AUC, color = Model)) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 2) +
+  geom_errorbar(aes(ymin = AUC_lower, ymax = AUC_upper), width = 0.05, alpha = 0.5) +
+  scale_x_log10(breaks = PANEL_SIZES) +
+  facet_wrap(~Track, ncol = 1) +
+  scale_color_manual(values = model_pal[SWEEP_MODELS]) +
+  labs(title = "Species panel size vs. AUC (species-only feature set)",
+       subtitle = "LASSO-selection-frequency-ranked panels; error bars: 95% CI",
+       x = "Panel size (species, log scale)", y = "AUC") +
+  theme(legend.position = "bottom")
+
+ggsave(file.path(SWEEP_OUT_DIR, "panel_size_vs_auc.png"), p_panel_sweep,
+       width = 8, height = 12, dpi = 300)
+
+cat("\nSection 17 outputs written to:", normalizePath(SWEEP_OUT_DIR), "\n")
+
+## =============================================================================
+## ---- 18. Raw-scale vs log1p comparison of all six models --------------------
+## Runs only when BOTH result folders exist (i.e. after you have run the script
+## once with TRANSFORM <- "none" and once with TRANSFORM <- "log1p").
+## =============================================================================
+f_raw <- file.path("results_figures",       "model_performance_summary.csv")
+f_log <- file.path("results_figures_log1p", "model_performance_summary.csv")
+if (file.exists(f_raw) && file.exists(f_log)) {
+  message("\n==== Section 18: raw vs log1p, all six models ====")
+  a <- read_csv(f_raw, show_col_types = FALSE) %>% dplyr::filter(Dataset == "Testing")
+  b <- read_csv(f_log, show_col_types = FALSE) %>% dplyr::filter(Dataset == "Testing")
+  tab_log <- dplyr::inner_join(a, b, by = "Model", suffix = c("_raw", "_log1p")) %>%
+    dplyr::transmute(Model,
+                     AUC_raw, AUC_log1p, Delta_AUC = AUC_log1p - AUC_raw,
+                     AUC_lower_log1p, AUC_upper_log1p,
+                     Brier_raw, Brier_log1p)
+  ## paired DeLong test needs the ROC objects of both runs; if you saved them
+  ## (section 13 saves fitted models/ROCs to the run's output folder) add the
+  ## test here. The table below is sufficient for the supplementary table.
+  readr::write_csv(tab_log, "log1p_all_models_comparison.csv")
+  print(tab_log, digits = 3)
+} else {
+  message("Section 18 skipped: run the script with TRANSFORM = 'none' AND 'log1p' first.")
+}
+
+## =============================================================================
+## ---- 19. Manuscript figures (Figures 1-3, Figures S1-S3) --------------------
+## Redraws the manuscript figures from this run's CSV/PNG outputs in one
+## consistent style. Writes to <OUT_DIR>/manuscript_figures/.
+## =============================================================================
+message("\n==== Section 19: manuscript figures ====")
+pkgs <- c("readr", "dplyr", "tidyr", "ggplot2", "patchwork", "png", "grid", "stringr")
+new  <- pkgs[!pkgs %in% installed.packages()[, "Package"]]
+if (length(new)) install.packages(new)
+invisible(lapply(pkgs, library, character.only = TRUE))
+
+## Other packages loaded in the same R session (randomForest, MASS, mixOmics, caret ...)
+## mask some ggplot2/dplyr functions; pin the ones used here so the script works in any session.
+margin    <- ggplot2::margin
+select    <- dplyr::select
+filter    <- dplyr::filter
+mutate    <- dplyr::mutate
+arrange   <- dplyr::arrange
+rename    <- dplyr::rename
+slice_head <- dplyr::slice_head
+
+R_DIR   <- OUT_DIR                       # this run's results folder
+FIG_DIR <- file.path(R_DIR, "manuscript_figures")
+dir.create(FIG_DIR, showWarnings = FALSE, recursive = TRUE)
+
+pal_fs <- c("Clinical-only" = "#8a8a8a", "Species-only" = "#3B528B", "Combined" = "#B2182B")
+th <- theme_classic(base_size = 8) +
+  theme(plot.title = element_text(face = "bold", size = 9),
+        plot.tag   = element_text(face = "bold", size = 11),
+        legend.position = "none")
+
+## readable species label: "Roseburia inulinivorans (CAG00582)"
+lab <- function(f) {
+  cag <- sub(".*_CAG([0-9A-Za-z]+).*$", "CAG\\1", f)
+  n   <- sub("_CAG[^_]*$", "", f)
+  n   <- gsub("\\.\\.\\.", " / ", n)
+  n   <- sapply(strsplit(n, " / ", fixed = TRUE), `[`, 1)
+  n   <- gsub("\\.\\.", ". ", n)
+  n   <- gsub("\\.", " ", n)
+  n   <- trimws(gsub("\\s+", " ", n))
+  paste0(n, " (", cag, ")")
+}
+nice_model <- c(ElasticNet = "Elastic net", sPLSDA = "sPLS-DA", NaiveBayes = "Naive Bayes")
+rename_model <- function(x) ifelse(x %in% names(nice_model), nice_model[x], x)
+
+## ---- Figure 1: model performance --------------------------------------------
+perf <- read_csv(file.path(R_DIR, "model_performance_summary.csv"), show_col_types = FALSE)
+te <- perf %>% filter(Dataset == "Testing") %>% arrange(AUC) %>%
+  mutate(Model_lab = factor(rename_model(Model), levels = rename_model(Model)))
+tr <- perf %>% filter(Dataset == "Training") %>%
+  dplyr::select(Model, AUC_train = AUC) %>%
+  right_join(te %>% dplyr::select(Model, Model_lab), by = "Model")
+
+f1a <- ggplot(te, aes(y = Model_lab)) +
+  geom_vline(xintercept = 0.5, linetype = "dotted") +
+  geom_errorbarh(aes(xmin = AUC_lower, xmax = AUC_upper), height = 0.2, colour = "#B2182B") +
+  geom_point(aes(x = AUC, shape = "Test (95% CI)"), colour = "#B2182B", size = 2.5) +
+  geom_point(data = tr, aes(x = AUC_train, shape = "Training"), colour = "#8a8a8a", size = 2) +
+  scale_shape_manual(values = c("Test (95% CI)" = 16, "Training" = 18), name = NULL) +
+  scale_x_continuous(breaks = seq(0.5, 1, 0.1)) +
+  coord_cartesian(xlim = c(0.45, 1.02)) +
+  labs(x = "AUC", y = NULL, title = "Discrimination", tag = "a") +
+  th + theme(legend.position = "bottom", legend.key.size = unit(0.3, "cm"),
+             legend.margin = margin(0, 0, 0, 0), legend.text = element_text(size = 7))
+f1b <- ggplot(te, aes(y = Model_lab, x = Brier)) +
+  geom_col(fill = "#3B528B", width = 0.6) +
+  geom_text(aes(label = sprintf("%.2f", Brier)), hjust = -0.2, size = 2.5) +
+  scale_x_continuous(breaks = seq(0, 0.4, 0.1), limits = c(0, 0.48)) +
+  labs(x = "Brier score", y = NULL, title = "Calibration error", tag = "b") +
+  th + theme(axis.text.y = element_blank())
+fig1 <- f1a + f1b + plot_layout(widths = c(1.5, 1))
+ggsave(file.path(FIG_DIR, "Figure1_model_performance.png"), fig1, width = 7.2, height = 2.6, dpi = 300)
+
+## ---- Figure 2: added value of species and medication analyses ---------------
+cc <- read_csv(file.path(R_DIR, "clinical_species_combined_comparison.csv"), show_col_types = FALSE)
+mc <- read_csv(file.path(R_DIR, "combined_medication_comparison.csv"), show_col_types = FALSE)
+un <- read_csv(file.path(R_DIR, "untreated_sensitivity_comparison.csv"), show_col_types = FALSE)
+
+d2a <- cc %>% filter(Track %in% names(pal_fs), Model %in% c("RF", "XGBoost")) %>%
+  mutate(Track = factor(Track, levels = names(pal_fs)),
+         lab = paste0(Track, ", ", Model)) %>%
+  arrange(Track, Model) %>%
+  mutate(lab = factor(lab, levels = rev(unique(lab))))
+f2a <- ggplot(d2a, aes(y = lab, x = AUC, colour = Track, shape = Model)) +
+  geom_errorbarh(aes(xmin = AUC_lower, xmax = AUC_upper), height = 0.2) +
+  geom_point(size = 2.5) +
+  scale_colour_manual(values = pal_fs) + scale_shape_manual(values = c(RF = 16, XGBoost = 15)) +
+  scale_x_continuous(breaks = seq(0.7, 1, 0.1)) +
+  coord_cartesian(xlim = c(0.65, 1.01)) +
+  labs(x = "AUC (95% CI)", y = NULL, title = "Feature sets", tag = "a") + th
+
+d2b <- bind_rows(
+  mc %>% filter(Model %in% c("RF", "XGBoost")) %>%
+    transmute(Model, grp = ifelse(Track == "Combined", "Combined", "Comb.+medication"),
+              AUC, AUC_lower, AUC_upper,
+              col = ifelse(Track == "Combined", "#B2182B", "#7a0f1e")),
+  un %>% filter(Model %in% c("RF", "XGBoost")) %>%
+    transmute(Model, grp = ifelse(grepl("^Full", Cohort), "Species, full", "Species, metformin/PPI-naive"),
+              AUC, AUC_lower, AUC_upper,
+              col = ifelse(grepl("^Full", Cohort), "#3B528B", "#7f95c9"))
+) %>% mutate(lab = paste0(grp, ", ", Model))
+## order: RF rows first, then XGBoost rows (as in the manuscript)
+ord2b <- unlist(lapply(c("RF", "XGBoost"), function(m)
+  paste0(c("Combined", "Comb.+medication", "Species, full", "Species, metformin/PPI-naive"), ", ", m)))
+d2b$lab <- factor(d2b$lab, levels = rev(ord2b))
+f2b <- ggplot(d2b, aes(y = lab, x = AUC, colour = col)) +
+  geom_errorbarh(aes(xmin = AUC_lower, xmax = AUC_upper), height = 0.2) +
+  geom_point(size = 2.5) + scale_colour_identity() +
+  scale_x_continuous(breaks = seq(0.6, 1, 0.1)) +
+  coord_cartesian(xlim = c(0.6, 1.01)) +
+  labs(x = "AUC (95% CI)", y = NULL, title = "Medication analyses", tag = "b") + th
+fig2 <- f2a + f2b + plot_layout(widths = c(1, 1.2))
+ggsave(file.path(FIG_DIR, "Figure2_added_value_and_medication.png"), fig2, width = 8.2, height = 3, dpi = 300)
+
+## ---- Figure 3: control groups ------------------------------------------------
+gs <- read_csv(file.path(R_DIR, "group_stratified", "group_stratified_summary.csv"), show_col_types = FALSE)
+track_names <- c(HC_vs_IHD = "Healthy controls vs IHD", UMMC_vs_IHD = "UMMC vs IHD", MMC_vs_IHD = "MMC vs IHD")
+d3 <- gs %>% filter(Track %in% names(track_names), Model %in% c("RF", "XGBoost")) %>%
+  mutate(Feature_set = factor(Feature_set, levels = c("Combined", "Species-only", "Clinical-only")),
+         ypos = as.numeric(Feature_set) + ifelse(Model == "RF", -0.12, 0.12))
+panel3 <- function(trk, first) {
+  d <- d3 %>% filter(Track == trk)
+  ggplot(d, aes(y = ypos, x = AUC, colour = Feature_set, shape = Model)) +
+    geom_vline(xintercept = 0.5, linetype = "dotted") +
+    geom_errorbarh(aes(xmin = AUC_lower, xmax = AUC_upper), height = 0.12) +
+    geom_point(size = 2.2) +
+    scale_colour_manual(values = pal_fs, guide = "none") +
+    scale_shape_manual(values = c(RF = 16, XGBoost = 15), name = NULL) +
+    scale_y_continuous(breaks = 1:3, labels = levels(d3$Feature_set), limits = c(0.5, 3.5)) +
+    scale_x_continuous(breaks = seq(0.5, 1, 0.1)) +
+    coord_cartesian(xlim = c(0.45, 1.02)) +
+    labs(x = "AUC (95% CI)", y = NULL, title = track_names[[trk]]) +
+    th + theme(legend.position = "bottom", plot.title = element_text(face = "bold", size = 8.5),
+               axis.text.y = if (first) element_text() else element_blank(),
+               axis.ticks.y = if (first) element_line() else element_line())
+}
+fig3 <- wrap_plots(lapply(seq_along(track_names), function(k) panel3(names(track_names)[k], k == 1)),
+                   nrow = 1, guides = "collect") +
+  plot_annotation(tag_levels = "a") & theme(legend.position = "bottom",
+                                            plot.tag = element_text(face = "bold", size = 11))
+ggsave(file.path(FIG_DIR, "Figure3_control_groups.png"), fig3, width = 7.4, height = 2.5, dpi = 300)
+
+## ---- Supplementary Figure S1: stability + differential abundance -------------
+st <- read_csv(file.path(R_DIR, "feature_selection_stability.csv"), show_col_types = FALSE) %>%
+  slice_head(n = 25) %>% mutate(lab = factor(lab(Feature), levels = rev(lab(Feature))))
+fs1a <- ggplot(st, aes(x = SelectionFrequency * 100, y = lab)) +
+  geom_segment(aes(x = 0, xend = SelectionFrequency * 100, yend = lab), colour = "#3B528B") +
+  geom_point(colour = "#3B528B", size = 2) +
+  scale_x_continuous(limits = c(0, 100)) +
+  labs(x = "Selection frequency (% of 30 bootstraps)", y = NULL,
+       title = "LASSO selection stability (top 25)", tag = "a") + th +
+  theme(axis.text.y = element_text(size = 6))
+wx <- read_csv(file.path(R_DIR, "wilcoxon_differential_abundance.csv"), show_col_types = FALSE) %>%
+  arrange(p_value) %>% slice_head(n = 20) %>%
+  mutate(lab = factor(lab(Feature), levels = rev(lab(Feature))))
+fs1b <- ggplot(wx, aes(x = -log10(adj_p), y = lab)) +
+  geom_col(fill = "#B2182B", width = 0.65) +
+  geom_vline(xintercept = -log10(0.05), linetype = "dashed") +
+  labs(x = expression(-log[10]~"(FDR-adjusted p)"), y = NULL,
+       title = "Differential abundance (top 20)", tag = "b") + th +
+  theme(axis.text.y = element_text(size = 6))
+ggsave(file.path(FIG_DIR, "FigureS1_stability_and_differential_abundance.png"),
+       fs1a + fs1b + plot_layout(widths = c(1, 1)), width = 9, height = 4.0, dpi = 300)
+
+## ---- Supplementary Figures S2 and S3: two R-generated PNGs side by side ----
+## Each image keeps its own aspect ratio (no stretching); panels are tagged a and b.
+composite <- function(path_a, path_b, out_file, total_width) {
+  ia <- png::readPNG(path_a); ib <- png::readPNG(path_b)
+  ar_a <- dim(ia)[2] / dim(ia)[1]; ar_b <- dim(ib)[2] / dim(ib)[1]
+  mk <- function(img, tag) {
+    wrap_elements(full = grid::rasterGrob(img, interpolate = TRUE)) + labs(tag = tag) +
+      theme(plot.tag = element_text(face = "bold", size = 12),
+            plot.tag.position = c(0.02, 0.98))
+  }
+  g <- (mk(ia, "a") + mk(ib, "b")) + plot_layout(widths = c(ar_a, ar_b))
+  ggsave(file.path(FIG_DIR, out_file), g, width = total_width,
+         height = total_width / (ar_a + ar_b), dpi = 300)
+}
+composite(file.path(R_DIR, "roc_curves_testing.png"), file.path(R_DIR, "calibration_plot.png"),
+          "FigureS2_ROC_and_calibration.png", 9)
+composite(file.path(R_DIR, "rf_feature_importance.png"), file.path(R_DIR, "shap_importance_beeswarm.png"),
+          "FigureS3_importance_and_SHAP.png", 10)
+
+cat("Figures written to:", normalizePath(FIG_DIR), "\n")
+
+
+## ---- Shut down parallel workers (important -- otherwise they linger) -------
+stopCluster(cl)
+registerDoSEQ()
